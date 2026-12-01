@@ -45,6 +45,17 @@ Native providers route intermediate `MLFeatureValue` objects without Rust
 inference arithmetic or tensor readback; CoreML may still make internal copies.
 Explicit compute permissions do not establish observed accelerator placement.
 
+The CoreML test target includes `source_session_predicts_across_projection_numerics_and_partitioning`.
+It compiles WebNN text and a local SafeTensors sidecar through the source-session
+API, requires multiple native children, and checks two predictions against a
+signed input vector's absolute values rotated by the authored projection layers.
+It verifies the feature names, shapes and data types at the native boundary.
+
+This fork predates [upstream's CoreML name mapping](https://github.com/rustnn/rustnn/pull/276).
+An input named `state` fails to load on macOS at this stack's base and composition
+head. A port to upstream must carry its public-to-physical feature names through
+the native provider boundary.
+
 Each split head has a CoreML runtime/export library check; the composition head
 also checks all targets. Host tests and documentation results are recorded with
 exact pushed heads in the handoff receipts. Hosted CI runs the Rust, WPT and
