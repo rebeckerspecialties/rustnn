@@ -9,6 +9,7 @@ use objc::runtime::Object;
 use objc::{class, msg_send, sel, sel_impl};
 use prost::Message;
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
 
@@ -47,7 +48,7 @@ impl CoremlNativeSession {
     /// child routing plan (`plan.json`) and a completion marker. When the entry is
     /// complete the WebNN source is not read at all: the children are loaded from the
     /// cached bundle after a `cache/hit` notification. Otherwise (`cache/miss`) the
-    /// source is lowered as usual, exported into a staging directory beside the entry,
+    /// source is lowered as usual, exported into a private staging directory for the key,
     /// published with an atomic rename, and loaded from its final location. An entry
     /// that fails to load is removed and rebuilt once; a bundle that fails to load
     /// right after it was built is removed and the error returned.
@@ -66,7 +67,7 @@ impl CoremlNativeSession {
         mut progress: impl FnMut(&str),
     ) -> Result<Self, GraphError> {
         let entry = CacheEntry::new(cache_dir.as_ref(), key)?;
-        if entry.is_complete() {
+        if let Some(generation) = entry.complete_generation()? {
             progress("cache/hit");
             match entry.plan().and_then(|plan| {
                 load_persistent_bundle(&entry.bundle(), plan.as_deref(), policy, &mut progress)
@@ -81,7 +82,7 @@ impl CoremlNativeSession {
                         entry.dir.display()
                     );
                     progress("cache/evict");
-                    let _ = fs::remove_dir_all(&entry.dir);
+                    entry.discard_if_current(&generation)?;
                 }
             }
         }
@@ -96,14 +97,18 @@ impl CoremlNativeSession {
         entry.publish(&data, weights.as_ref())?;
         drop(data);
         drop(weights);
-        let model = entry
-            .plan()
-            .and_then(|plan| {
-                load_persistent_bundle(&entry.bundle(), plan.as_deref(), policy, &mut progress)
-            })
-            .inspect_err(|_| {
-                let _ = fs::remove_dir_all(&entry.dir);
-            })?;
+        let generation =
+            fs::File::open(&entry.dir).map_err(|e| GraphError::export(&entry.dir, e))?;
+        let model = entry.plan().and_then(|plan| {
+            load_persistent_bundle(&entry.bundle(), plan.as_deref(), policy, &mut progress)
+        });
+        let model = match model {
+            Ok(model) => model,
+            Err(error) => {
+                entry.discard_if_current(&generation)?;
+                return Err(error);
+            }
+        };
         progress("bundle/done");
         Ok(Self { model })
     }
@@ -189,10 +194,46 @@ impl CacheEntry {
             Err(error) => Err(GraphError::export(path, error)),
         }
     }
-    /// Export the encoded model and its weights into a staging directory beside
-    /// the entry, then publish the entry with one atomic rename. Stale staging
-    /// directories of this key from earlier processes are removed first. When
-    /// another process published the same key meanwhile, its complete entry wins.
+    // Keep the directory open while loading. Its inode cannot be recycled if
+    // another process evicts the entry and publishes a replacement.
+    fn complete_generation(&self) -> Result<Option<fs::File>, GraphError> {
+        match fs::File::open(&self.dir) {
+            Ok(dir) => Ok(self.is_complete().then_some(dir)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(GraphError::export(&self.dir, error)),
+        }
+    }
+
+    fn lock(&self) -> Result<fs::File, GraphError> {
+        let path = self.dir.with_file_name(format!(".lock-{}", self.key));
+        let lock = fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|e| GraphError::export(&path, e))?;
+        lock.lock().map_err(|e| GraphError::export(path, e))?;
+        Ok(lock)
+    }
+
+    fn discard_if_current(&self, generation: &fs::File) -> Result<(), GraphError> {
+        let _lock = self.lock()?;
+        let old = generation
+            .metadata()
+            .map_err(|e| GraphError::export(&self.dir, e))?;
+        match fs::metadata(&self.dir) {
+            Ok(current) if (old.dev(), old.ino()) == (current.dev(), current.ino()) => {
+                fs::remove_dir_all(&self.dir).map_err(|e| GraphError::export(&self.dir, e))
+            }
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(GraphError::export(&self.dir, e)),
+        }
+    }
+
+    /// Serialize publication for one key. Caller keys cannot start with a dot,
+    /// so even a staging directory left by an interrupted writer is unambiguous.
     pub(super) fn publish(&self, model_bytes: &[u8], weights: &[u8]) -> Result<(), GraphError> {
         let parent = self
             .dir
@@ -201,44 +242,30 @@ impl CacheEntry {
                 reason: "compiled bundle cache directory has no parent".into(),
             })?;
         fs::create_dir_all(parent).map_err(|e| GraphError::export(parent, e))?;
-        let prefix = format!("{}.partial-", self.key);
-        if let Ok(entries) = fs::read_dir(parent) {
-            for stale in entries.flatten() {
-                if stale.file_name().to_string_lossy().starts_with(&prefix) {
-                    let _ = fs::remove_dir_all(stale.path());
-                }
-            }
+        let _lock = self.lock()?;
+        if self.is_complete() {
+            return Ok(());
         }
-        let staging = parent.join(format!("{prefix}{}", std::process::id()));
-        let staged = CacheEntry {
-            key: self.key.clone(),
-            dir: staging.clone(),
-        };
-        fs::create_dir_all(&staging).map_err(|e| GraphError::export(&staging, e))?;
-        let exported =
-            export_bundle_to(model_bytes, Some(weights), &staged.bundle()).and_then(|plan| {
-                if let Some(plan) = plan {
-                    let path = staging.join(Self::PLAN);
-                    fs::write(&path, plan).map_err(|e| GraphError::export(path, e))?;
-                }
-                let marker = staging.join(Self::COMPLETE);
-                fs::write(&marker, b"complete\n").map_err(|e| GraphError::export(marker, e))
-            });
-        if let Err(error) = exported {
+        let staging = self.dir.with_file_name(format!(".stage-{}", self.key));
+        if staging.exists() {
+            fs::remove_dir_all(&staging).map_err(|e| GraphError::export(&staging, e))?;
+        }
+        fs::create_dir(&staging).map_err(|e| GraphError::export(&staging, e))?;
+        let exported = (|| {
+            if let Some(plan) =
+                export_bundle_to(model_bytes, Some(weights), &staging.join(Self::BUNDLE))?
+            {
+                let path = staging.join(Self::PLAN);
+                fs::write(&path, plan).map_err(|e| GraphError::export(path, e))?;
+            }
+            let marker = staging.join(Self::COMPLETE);
+            fs::write(&marker, b"complete\n").map_err(|e| GraphError::export(marker, e))?;
+            fs::rename(&staging, &self.dir).map_err(|e| GraphError::export(&self.dir, e))
+        })();
+        if exported.is_err() {
             let _ = fs::remove_dir_all(&staging);
-            return Err(error);
         }
-        match fs::rename(&staging, &self.dir) {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                let _ = fs::remove_dir_all(&staging);
-                if self.is_complete() {
-                    Ok(())
-                } else {
-                    Err(GraphError::export(&self.dir, error))
-                }
-            }
-        }
+        exported
     }
 }
 
@@ -413,14 +440,15 @@ mod tests {
     }
 
     #[test]
-    fn publish_exports_atomically_and_removes_stale_staging() {
+    fn publish_recovers_private_staging_and_preserves_neighboring_keys() {
         let cache = tempfile::tempdir().unwrap();
         let root = cache.path().join("compiled");
         let entry = CacheEntry::new(&root, "tiny").unwrap();
-        let stale = root.join("tiny.partial-1");
+        let stale = root.join(".stage-tiny");
         fs::create_dir_all(stale.join("bundle.mlmodelc")).unwrap();
-        let other = root.join("other.partial-1");
-        fs::create_dir_all(&other).unwrap();
+        let other = CacheEntry::new(&root, "tiny.partial-1").unwrap();
+        other.publish(&tiny_model(), &[]).unwrap();
+        let other_generation = other.complete_generation().unwrap().unwrap();
         entry.publish(&tiny_model(), &[]).unwrap();
         assert!(entry.is_complete());
         assert!(
@@ -433,18 +461,90 @@ mod tests {
             "a single program has no routing plan"
         );
         assert!(!stale.exists(), "stale staging of this key removed");
-        assert!(other.exists(), "other keys untouched");
-        let names: Vec<_> = fs::read_dir(&root)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        assert!(
-            !names.iter().any(|n| n.starts_with("tiny.partial-")),
-            "{names:?}"
+        assert!(other.is_complete());
+        assert_eq!(
+            other_generation.metadata().unwrap().ino(),
+            fs::metadata(&other.dir).unwrap().ino()
         );
         // Publishing again onto a complete entry keeps the existing entry.
         entry.publish(&tiny_model(), &[]).unwrap();
         assert!(entry.is_complete());
+    }
+
+    #[test]
+    fn failed_reader_cannot_evict_a_new_generation() {
+        let cache = tempfile::tempdir().unwrap();
+        let entry = CacheEntry::new(cache.path(), "tiny").unwrap();
+        entry.publish(&tiny_model(), &[]).unwrap();
+        let first = entry.complete_generation().unwrap().unwrap();
+        entry.discard_if_current(&first).unwrap();
+        entry.publish(&tiny_model(), &[]).unwrap();
+
+        entry.discard_if_current(&first).unwrap();
+        assert!(entry.is_complete());
+        assert_ne!(
+            first.metadata().unwrap().ino(),
+            fs::metadata(&entry.dir).unwrap().ino()
+        );
+    }
+
+    #[test]
+    fn concurrent_cold_sessions_keep_both_overlapping_keys_loadable() {
+        let cache = tempfile::tempdir().unwrap();
+        let source = cache.path().join("model.webnn");
+        fs::write(
+            &source,
+            r#"webnn_graph "cache" v1 {
+                inputs { x: f32[4]; }
+                nodes { y = add(x, x); }
+                outputs { y; }
+            }"#,
+        )
+        .unwrap();
+        let old_staging_name = format!("tiny.partial-{}", std::process::id());
+        let policy = CoremlComputeUnits::CpuOnly;
+        CoremlNativeSession::compile_webnn_source_cached_with_progress(
+            &source,
+            policy,
+            cache.path(),
+            &old_staging_name,
+            |_| {},
+        )
+        .unwrap();
+
+        let both_missed = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    CoremlNativeSession::compile_webnn_source_cached_with_progress(
+                        &source,
+                        policy,
+                        cache.path(),
+                        "tiny",
+                        |phase| {
+                            if phase == "cache/miss" {
+                                both_missed.wait();
+                            }
+                        },
+                    )
+                    .unwrap();
+                });
+            }
+        });
+
+        fs::remove_file(&source).unwrap();
+        for key in ["tiny", &old_staging_name] {
+            let mut hit = false;
+            CoremlNativeSession::compile_webnn_source_cached_with_progress(
+                &source,
+                policy,
+                cache.path(),
+                key,
+                |phase| hit |= phase == "cache/hit",
+            )
+            .unwrap();
+            assert!(hit, "{key}");
+        }
     }
 
     #[test]
@@ -453,9 +553,7 @@ mod tests {
         let entry = CacheEntry::new(cache.path(), "bad").unwrap();
         assert!(entry.publish(b"invalid protobuf", &[]).is_err());
         assert!(!entry.dir.exists());
-        assert!(!cache.path().join("bad.partial-1").exists());
-        let leftovers: Vec<_> = fs::read_dir(cache.path()).unwrap().collect();
-        assert!(leftovers.is_empty(), "{leftovers:?}");
+        assert!(!cache.path().join(".stage-bad").exists());
     }
 
     #[cfg(target_vendor = "apple")]

@@ -251,7 +251,11 @@ persistent compiled-bundle cache owned by the application. `cache_dir/<key>/`
 holds the exported bundle, the native child routing plan and a completion
 marker; a complete entry is loaded without reading the source (`cache/hit`
 notification), otherwise the source is lowered as above, exported into a staging
-directory beside the entry and published with one atomic rename (`cache/miss`).
+directory and published with one atomic rename (`cache/miss`). Writers for the
+same key share a file lock. Hidden lock and staging paths are reserved for the
+cache. After an interruption, the next build of that key reclaims its hidden
+staging directory. Older `<key>.partial-<pid>` paths can also be valid application
+keys, so the cache preserves them.
 An entry that fails to load is removed and rebuilt once. The key is the caller's
 identity for the source bundle, the native library and the policy, all of which
 change the exported bundle; the cache never evicts other keys, so the
