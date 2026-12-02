@@ -11,6 +11,7 @@ This changelog consolidates the previous `RELEASE_NOTES_*.md` files into a singl
 ### Changed
 
 ### Fixed
+- `make onnxruntime-download` fails when the download fails instead of printing success over an error page saved as the archive. It falls back to the `Microsoft.ML.OnnxRuntime` NuGet package, checked against its published SHA-512, when the GitHub release is unavailable, and installs through a temporary directory so an interrupted run leaves nothing a later run or a CI cache takes for an install. CI installs ONNX Runtime through `.github/actions/onnxruntime`, a cache of its own that is checked after restore.
 
 ## [0.6.0] - 2026-10-14
 

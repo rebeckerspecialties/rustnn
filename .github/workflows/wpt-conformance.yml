@@ -56,7 +56,7 @@ jobs:
       - name: Install flatc
         if: matrix.backend.id == 'litert'
         run: |
-          curl -sSL "https://github.com/google/flatbuffers/releases/download/v25.12.19/Linux.flatc.binary.clang++-18.zip" -o /tmp/flatc.zip
+          curl -fsSL "https://github.com/google/flatbuffers/releases/download/v25.12.19/Linux.flatc.binary.clang++-18.zip" -o /tmp/flatc.zip
           sudo unzip -o /tmp/flatc.zip flatc -d /usr/local/bin
           sudo chmod +x /usr/local/bin/flatc
           flatc --version
@@ -74,13 +74,20 @@ jobs:
         with:
           # Cargo can reuse litert-sys build-script output without downloading
           # its libraries again. Restore both together to keep linker paths valid.
+          # `target/*`, not `target`: an exclusion only removes a matched child.
           path: |
-            target
+            target/*
+            !target/onnxruntime
             ${{ matrix.backend.id == 'litert' && '~/.cache/litert-sys' || '' }}
           key: ${{ runner.os }}-${{ runner.arch }}-wpt-${{ matrix.backend.id }}-cargo-v2-${{ hashFiles('Cargo.lock') }}
 
       - name: Fetch WPT corpus
         run: node scripts/fetch_wpt.mjs
+
+      - name: Install ONNX Runtime
+        if: matrix.backend.id == 'onnx'
+        # Cached separately from target/ and checked before use; see the action.
+        uses: ./.github/actions/onnxruntime
 
       - name: Run WPT conformance tests
         env:

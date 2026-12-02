@@ -35,6 +35,25 @@
   model/reference fixture is optional. macOS CI runs its numerical and cache-content gates
   via `make test-coreml-kv-benchmark`, without asserting a performance threshold.
 
+## ONNX Runtime install
+
+Jobs that run ONNX Runtime install it with the composite action `.github/actions/onnxruntime`.
+That action restores `target/onnxruntime` from a cache entry of its own, runs
+`make onnxruntime-download`, and saves the result right after that target succeeds. Only the
+ONNX jobs use it; `test-wpt-report` needs ONNX Runtime only for `WPT_BACKEND=onnx`. The nightly
+skips its report with a warning when the install fails and still deploys the site. The key
+hashes the `ORT_*` settings in the Makefile and `scripts/download_onnxruntime.sh`. The target
+accepts a restored install only when it finds the stamp the script writes after a verified
+install, plus the library `ORT_DYLIB_FILE` names; anything else is reinstalled. The `target`
+caches exclude `target/onnxruntime`. The script downloads into a temporary directory, retries
+on its own instead of with `curl --retry`, checks the HTTP status, and falls back from the
+GitHub release archive to the NuGet package checked against its SHA-512.
+
+Keep the same rules for any new cached download: fail on a bad response, verify what arrived,
+move it into place last, and validate what a cache restored before using it. A failed step only
+skips the save of `actions/cache`; a step that hides its failure (`|| true`) can store a broken
+result under an immutable key.
+
 ## Pages deployment
 
 GitHub Pages is configured with "GitHub Actions" as the source. `docs.yml` deploys on pushes to
