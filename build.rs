@@ -6,12 +6,14 @@ use std::{fs::File, path::Path};
 
 use seahash::SeaHasher;
 
+#[cfg(feature = "coreml-converter")]
 fn collect_protos(dir: &str) -> Vec<String> {
     let mut files = Vec::new();
     recurse(dir.as_ref(), &mut files);
     files
 }
 
+#[cfg(feature = "coreml-converter")]
 fn recurse(dir: &Path, files: &mut Vec<String>) {
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
@@ -25,7 +27,7 @@ fn recurse(dir: &Path, files: &mut Vec<String>) {
     }
 }
 
-#[cfg(feature = "litert-runtime")]
+#[cfg(feature = "litert-converter")]
 fn run_flatc(schema: &str, out_dir: &str) -> Result<(), String> {
     let status = Command::new("flatc")
         .args(["--rust", "-o", out_dir, schema])
@@ -51,7 +53,7 @@ fn run_flatc(schema: &str, out_dir: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(feature = "litert-runtime")]
+#[cfg(feature = "litert-converter")]
 fn build_tflite_schema() {
     let out_dir = env::var("OUT_DIR").unwrap();
     run_flatc("protos/tflite/schema.fbs", &out_dir)
@@ -59,6 +61,7 @@ fn build_tflite_schema() {
     println!("cargo:rerun-if-changed=protos/tflite/schema.fbs");
 }
 
+#[cfg(feature = "coreml-converter")]
 fn build_coreml_protos() -> Result<(), Box<dyn std::error::Error>> {
     let mut config = prost_build::Config::new();
     config.bytes(["."]); // Fix clippy::needless_borrows_for_generic_args
@@ -73,7 +76,8 @@ fn build_coreml_protos() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(feature = "coreml-runtime")]
 fn build_coreml_shim() {
     // Build scripts run on the host: select by the Cargo target, not the host's
-    // cfg. watchOS uses the Rust exporter; the shim only loads and predicts.
+    // cfg. The shim also builds for watchOS, where `rustnn_coreml_compile` reports
+    // that the public compiler is unavailable (the `coreml-export` route replaces it).
     if !matches!(
         env::var("CARGO_CFG_TARGET_OS").as_deref(),
         Ok("macos" | "ios" | "tvos" | "watchos" | "visionos")
@@ -96,9 +100,28 @@ fn build_coreml_shim() {
     // The shim's `@catch (...)` pulls in the C++ runtime (__cxa_begin_catch,
     // std::terminate); Rust links with -nodefaultlibs, so request libc++.
     println!("cargo:rustc-link-lib=dylib=c++");
+
+    // The `block` crate links `BlocksRuntime` on every target except macOS and iOS. On
+    // tvOS, watchOS and visionOS the blocks runtime is part of libSystem and no such library
+    // exists. Put an empty one on the search path so the link resolves.
+    if !matches!(
+        env::var("CARGO_CFG_TARGET_OS").as_deref(),
+        Ok("macos" | "ios")
+    ) {
+        let out_dir = std::path::PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+        let stub = out_dir.join("blocks_runtime_stub.c");
+        fs::write(&stub, "typedef int rustnn_blocks_runtime_stub;\n").expect("write stub");
+        cc::Build::new()
+            .file(&stub)
+            .cargo_metadata(false)
+            .compile("BlocksRuntime");
+        println!("cargo:rustc-link-search=native={}", out_dir.display());
+    }
 }
 
-fn create_source_hash(source_files: &[&str]) {
+/// Hash `source_files` into `OUT_DIR/<output_name>` so a backend can key its on-disk cache on
+/// the sources that produce the cached artifact.
+fn create_source_hash(source_files: &[&str], output_name: &str) {
     let mut hasher = SeaHasher::new();
     let mut buffer = Vec::new();
 
@@ -123,7 +146,7 @@ fn create_source_hash(source_files: &[&str]) {
 
     // 3. Write the combined hash out
     let out_dir = env::var("OUT_DIR").unwrap();
-    let dest_path = Path::new(&out_dir).join("source_hash.txt");
+    let dest_path = Path::new(&out_dir).join(output_name);
     fs::write(dest_path, hash_string).unwrap();
 }
 
@@ -209,13 +232,14 @@ fn copy_litert_dlls(dir: &Path) {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Only compile CoreML protos - ONNX protos come from webnn-onnx-utils
+    #[cfg(feature = "coreml-converter")]
     build_coreml_protos()?;
     #[cfg(feature = "coreml-runtime")]
     build_coreml_shim();
     embed_wpt_corpus()?;
 
-    // Build TFLite flatbuffer schema - Only required for the litert-runtime.
-    #[cfg(feature = "litert-runtime")]
+    // Build TFLite flatbuffer schema - Only required for litert-converter.
+    #[cfg(feature = "litert-converter")]
     build_tflite_schema();
 
     println!("cargo:rerun-if-changed=protos");
@@ -225,12 +249,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Let the binaries find the prebuilt LiteRT libraries at run time.
     forward_litert_lib_dir();
 
-    create_source_hash(&[
-        "src/converters/trtx.rs",
-        "src/converters/trtx_gru.rs",
-        "src/converters/trtx_lstm.rs",
-        "src/converters/trtx_rnn.rs",
-        "src/backends/trtx.rs",
-    ]);
+    create_source_hash(
+        &[
+            "src/converters/trtx.rs",
+            "src/converters/trtx_gru.rs",
+            "src/converters/trtx_lstm.rs",
+            "src/converters/trtx_rnn.rs",
+            "src/backends/trtx.rs",
+        ],
+        "source_hash.txt",
+    );
+    // Keys the CoreML compiled-bundle cache (src/executors/coreml_cache.rs): the converter
+    // decides the emitted MIL program, the shim performs the compilation.
+    create_source_hash(
+        &[
+            "src/converters/coreml_mlprogram.rs",
+            "src/converters/coreml_mlprogram/precision.rs",
+            "src/converters/coreml_blockwise.rs",
+            "src/converters/coreml_constant_fold.rs",
+            "src/converters/coreml_names.rs",
+            "src/converters/coreml_state.rs",
+            "src/executors/coreml_shim.mm",
+        ],
+        "coreml_source_hash.txt",
+    );
     Ok(())
 }

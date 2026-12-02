@@ -1,5 +1,5 @@
 //! Converter-only coverage for gather bounds on dynamically sized data.
-#![cfg(feature = "dynamic-inputs")]
+#![cfg(all(feature = "coreml-converter", feature = "dynamic-inputs"))]
 
 use prost::Message;
 use rustnn::GraphConverter;
@@ -58,7 +58,6 @@ fn graph(
             .expect("gather operation"),
         ],
         constant_operand_ids_to_handles: HashMap::new(),
-        id_to_constant_tensor_operand_map: HashMap::new(),
         quantized: false,
     }
 }
@@ -74,7 +73,7 @@ fn block(model: &Model) -> &Block {
     let Some(model::Type::MlProgram(program)) = &model.r#type else {
         panic!("expected MLProgram");
     };
-    &program.functions["main"].block_specializations["CoreML7"]
+    &program.functions["main"].block_specializations["CoreML8"]
 }
 
 fn producer<'a>(block: &'a Block, name: &str) -> &'a MilOperation {

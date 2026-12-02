@@ -2,16 +2,16 @@
 //!
 //! [`run_onnx_with_inputs`] loads the model bytes (plus optional external weights) into a new
 //! session on every call. [`run_onnx_with_inputs_checked`] additionally validates the inputs
-//! against WebNN descriptors, and [`run_onnx_zeroed`] feeds zero inputs (CLI `--run-onnx`).
+//! against WebNN descriptors, and [`run_onnx_zeroed`] feeds zero inputs.
+//! [`init_global_ort_env`] installs a custom environment shared with the ONNX backend.
 
 #![cfg(feature = "onnx-runtime")]
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Once;
+use std::sync::{Arc, RwLock};
 
-use log::{info, warn};
+use log::{debug, info, warn};
 use ndarray::{ArrayD, IxDyn};
 use ort::environment::Environment;
 use ort::session::SessionInputValue;
@@ -26,29 +26,99 @@ use crate::error::GraphError;
 use crate::graph::OperandDescriptor;
 use crate::runtime_checks::{RuntimeShapeState, TensorKind, validate_shape_data_length};
 
-static INIT: Once = Once::new();
+// Cache initialization failures as well as the process-wide environment.
+//
+// Having only one environment per process is also a limitation of the ort crate:
+// see https://github.com/pykeio/ort/blob/6ed2423cc08ca21d0b07f467b6e4387ef1bee2ce/src/environment.rs#L515-L517
+type OrtInitialization = Result<Arc<Environment>, Arc<dyn std::error::Error + Send + Sync>>;
+static ENVIRONMENT: RwLock<Option<OrtInitialization>> = RwLock::new(None);
 
-pub(crate) fn ensure_ort_initialized() -> Result<(), GraphError> {
-    let mut result = Ok(());
-    INIT.call_once(|| {
-        info!("Loading onnxruntime");
-        let _is_initial_load = ort::init()
-            .with_name("rustnn")
-            .with_execution_providers([ort::ep::CPU::default().build()])
-            .with_telemetry(false)
-            .commit();
+/// An ONNX Runtime environment has already been installed in rustnn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the global ONNX Runtime environment is already initialized")]
+pub struct OrtAlreadyInitialized;
 
-        let env = Environment::current().map_err(|e| {
-            warn!("Error loading onnxruntime: {e}");
-            GraphError::OnnxRuntimeUnavailable
-        });
-        if let Err(e) = env {
-            result = Err(e);
-            return;
-        }
-        info!("Loaded ONNX runtime");
-    });
-    result
+/// Installs a caller-configured ONNX Runtime environment for all rustnn sessions.
+///
+/// Register any EP libraries on `environment` before calling this function, and call
+/// it before device discovery or creating an ONNX context. The first successful
+/// initialization wins, including concurrent calls and rustnn's lazy initialization.
+/// A cached lazy-initialization failure may be replaced with a supplied environment.
+///
+/// # Errors
+/// Returns [`OrtAlreadyInitialized`] if an environment is already installed.
+pub fn init_global_ort_env(environment: Arc<Environment>) -> Result<(), OrtAlreadyInitialized> {
+    let mut state = ENVIRONMENT.write().unwrap_or_else(|e| e.into_inner());
+    if matches!(*state, Some(Ok(_))) {
+        return Err(OrtAlreadyInitialized);
+    }
+    *state = Some(Ok(environment));
+    Ok(())
+}
+
+/// Returns whether rustnn has a successfully installed ONNX Runtime environment.
+///
+/// This does not initialize the runtime. The result is a snapshot; use
+/// [`init_global_ort_env`] to atomically install an environment.
+pub fn is_ort_initialized() -> bool {
+    matches!(
+        *ENVIRONMENT.read().unwrap_or_else(|e| e.into_inner()),
+        Some(Ok(_))
+    )
+}
+
+pub(crate) fn ensure_ort_initialized() -> Result<Arc<Environment>, GraphError> {
+    let cached = ENVIRONMENT
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(result) = cached {
+        return result.map_err(|source| GraphError::OnnxRuntimeInitializationFailed { source });
+    }
+    let mut state = ENVIRONMENT.write().unwrap_or_else(|e| e.into_inner());
+    state
+        .get_or_insert_with(|| {
+            info!("Loading onnxruntime");
+            #[cfg(not(target_arch = "wasm32"))]
+            let path = std::env::var_os("ORT_DYLIB_PATH")
+                .filter(|path| !path.is_empty())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| {
+                    format!(
+                        "{}onnxruntime{}",
+                        std::env::consts::DLL_PREFIX,
+                        std::env::consts::DLL_SUFFIX
+                    )
+                    .into()
+                });
+            // Load explicitly before any other ort API: implicit loading can panic.
+            let result = (|| {
+                #[cfg(not(target_arch = "wasm32"))]
+                let builder = ort::init_from(path)
+                    .map_err(|error| Arc::new(error) as Arc<dyn std::error::Error + Send + Sync>)?;
+                #[cfg(target_arch = "wasm32")]
+                let builder = ort::init();
+                builder
+                    .with_name("rustnn")
+                    .with_execution_providers([ort::ep::CPU::default().build()])
+                    .with_telemetry(false)
+                    .build()
+                    .map(Arc::new)
+                    .map_err(|error| Arc::new(error) as Arc<dyn std::error::Error + Send + Sync>)
+            })();
+            match result {
+                Ok(env) => {
+                    info!("Loaded ONNX runtime");
+                    Ok(env)
+                }
+                Err(error) => {
+                    warn!("Error loading onnxruntime: {error}");
+                    Err(error)
+                }
+            }
+        })
+        .clone()
+        .map_err(|source| GraphError::OnnxRuntimeInitializationFailed { source })
 }
 
 /// Output metadata reported by [`run_onnx_zeroed`].
@@ -68,6 +138,10 @@ pub enum TensorData {
     Float32(Vec<f32>),
     /// 16-bit floats as raw bits.
     Float16(Vec<u16>), // f16 stored as u16 bits
+    /// Brain 16-bit floats as raw bits.
+    Bfloat16(Vec<u16>),
+    /// Finite E4M3 floats as raw bytes (ONNX FLOAT8E4M3FN).
+    Float8e4m3(Vec<u8>),
     /// Signed 8-bit integers.
     Int8(Vec<i8>),
     /// Unsigned 8-bit integers.
@@ -86,7 +160,8 @@ impl TensorData {
     fn len(&self) -> usize {
         match self {
             TensorData::Float32(v) => v.len(),
-            TensorData::Float16(v) => v.len(),
+            TensorData::Float16(v) | TensorData::Bfloat16(v) => v.len(),
+            TensorData::Float8e4m3(v) => v.len(),
             TensorData::Int8(v) => v.len(),
             TensorData::Uint8(v) => v.len(),
             TensorData::Int32(v) => v.len(),
@@ -131,9 +206,9 @@ pub fn run_onnx_zeroed(
     _inputs: &HashMap<String, OperandDescriptor>,
 ) -> Result<Vec<OnnxOutput>, GraphError> {
     // Initialize ort global environment (only once per process)
-    ensure_ort_initialized()?;
+    let env = ensure_ort_initialized()?;
 
-    let mut session = Session::builder()
+    let mut session = Session::builder(&env)
         .map_err(|e| GraphError::OnnxRuntimeFailed {
             reason: format!("session builder failed: {e}"),
         })?
@@ -233,8 +308,8 @@ pub fn run_onnx_path_with_inputs(
     model_path: impl AsRef<Path>,
     inputs: Vec<OnnxInput>,
 ) -> Result<Vec<OnnxOutputWithData>, GraphError> {
-    ensure_ort_initialized()?;
-    let session = Session::builder()
+    let env = ensure_ort_initialized()?;
+    let session = Session::builder(&env)
         .map_err(|e| GraphError::OnnxRuntimeFailed {
             reason: format!("session builder failed: {e}"),
         })?
@@ -278,9 +353,9 @@ fn run_onnx_with_inputs_impl(
     output_descriptors: Option<&HashMap<String, OperandDescriptor>>,
 ) -> Result<Vec<OnnxOutputWithData>, GraphError> {
     // Initialize ort global environment (only once per process)
-    ensure_ort_initialized()?;
+    let env = ensure_ort_initialized()?;
 
-    let mut builder = Session::builder()
+    let mut builder = Session::builder(&env)
         .map_err(|e| GraphError::OnnxRuntimeFailed {
             reason: format!("session builder failed: {e}"),
         })?
@@ -292,7 +367,7 @@ fn run_onnx_with_inputs_impl(
         builder = builder
             .with_external_initializer_file_in_memory(
                 ONNX_EXTERNAL_WEIGHTS_FILENAME,
-                Cow::Owned(weights.to_vec()),
+                Arc::from(weights),
             )
             .map_err(|e| GraphError::OnnxRuntimeFailed {
                 reason: format!("set external initializer failed: {e}"),
@@ -339,11 +414,10 @@ fn run_onnx_session_with_inputs(
     // Callers may pass inputs in any order (e.g. alphabetical); matching by name avoids wrong mapping.
     let inputs_by_name: HashMap<String, OnnxInput> =
         inputs.into_iter().map(|i| (i.name.clone(), i)).collect();
-    let debug_onnx = std::env::var("RUSTNN_DEBUG").as_deref() == Ok("1");
-    if debug_onnx {
-        eprintln!("[ONNX] session.inputs() order (feed order to runtime):");
+    if log::log_enabled!(log::Level::Debug) {
+        debug!("[ONNX] session.inputs() order (feed order to runtime):");
         for (idx, input_info) in session.inputs().iter().enumerate() {
-            eprintln!("  {}: {}", idx, input_info.name());
+            debug!("  {}: {}", idx, input_info.name());
         }
     }
     let mut input_session_values: Vec<SessionInputValue> = Vec::new();
@@ -354,7 +428,7 @@ fn run_onnx_session_with_inputs(
             .ok_or_else(|| GraphError::OnnxRuntimeFailed {
                 reason: format!("model expects input '{name}' but it was not provided"),
             })?;
-        if debug_onnx {
+        if log::log_enabled!(log::Level::Debug) {
             let shape_str = format!("{:?}", input.shape);
             let preview = match &input.data {
                 TensorData::Float32(d) if d.len() <= 12 => format!("data={:?}", d),
@@ -363,7 +437,7 @@ fn run_onnx_session_with_inputs(
                 }
                 _ => "".to_string(),
             };
-            eprintln!("  [ONNX] feeding {} shape={} {}", name, shape_str, preview);
+            debug!("  [ONNX] feeding {} shape={} {}", name, shape_str, preview);
         }
         let session_value = match &input.data {
             TensorData::Float32(data) => {
@@ -396,6 +470,11 @@ fn run_onnx_session_with_inputs(
                         })?
                     };
                 SessionInputValue::from(value)
+            }
+            TensorData::Bfloat16(_) | TensorData::Float8e4m3(_) => {
+                return Err(GraphError::OnnxRuntimeFailed {
+                    reason: "BF16 and FP8 tensor I/O is not supported yet".into(),
+                });
             }
             TensorData::Float16(data) => {
                 // Convert u16 bits to half::f16
@@ -797,13 +876,195 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_ort_device_tensor_lifecycle() {
-        // This test requires ONNX Runtime to be initialized
-        // Skip if initialization fails
-        if ensure_ort_initialized().is_err() {}
+    fn test_custom_environment_initialization() {
+        const CHILD: &str = "RUSTNN_TEST_CUSTOM_ORT_CHILD";
+        if let Some(mode) = std::env::var_os(CHILD) {
+            let env = if mode == "lazy" {
+                ensure_ort_initialized().unwrap()
+            } else {
+                Arc::new(
+                    ort::init_from(std::env::var_os("ORT_DYLIB_PATH").unwrap())
+                        .unwrap()
+                        .with_name("custom")
+                        .build()
+                        .unwrap(),
+                )
+            };
+            if mode == "lazy" {
+                let original = ensure_ort_initialized().unwrap();
+                assert_eq!(init_global_ort_env(env), Err(OrtAlreadyInitialized));
+                assert!(Arc::ptr_eq(&original, &ensure_ort_initialized().unwrap()));
+            } else {
+                if mode == "failure" {
+                    *ENVIRONMENT.write().unwrap() = Some(Err(Arc::new(std::io::Error::other(
+                        "previous load failure",
+                    ))));
+                }
+                let barrier = std::sync::Barrier::new(8);
+                let successes = std::thread::scope(|scope| {
+                    let handles: Vec<_> = (0..8)
+                        .map(|_| {
+                            let env = env.clone();
+                            let barrier = &barrier;
+                            scope.spawn(move || {
+                                barrier.wait();
+                                init_global_ort_env(env).is_ok()
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| usize::from(h.join().unwrap()))
+                        .sum::<usize>()
+                });
+                assert_eq!(successes, 1);
+                assert!(Arc::ptr_eq(&env, &ensure_ort_initialized().unwrap()));
+            }
+            return;
+        }
+        // This test needs a real runtime; the failure test below does not.
+        if std::env::var_os("ORT_DYLIB_PATH").is_none() {
+            return;
+        }
+        for mode in ["custom", "lazy", "failure"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "executors::onnx::tests::test_custom_environment_initialization",
+                    "--nocapture",
+                ])
+                .env(CHILD, mode)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{mode}: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
 
-        // Create a simple ONNX model (add operation: y = x + 1)
-        // For now, we'll skip this test as it requires a real ONNX model
-        // Will be added when we have a test model available
+    #[test]
+    fn test_ort_discovery_waits_for_backend_selection() {
+        const CHILD: &str = "RUSTNN_TEST_LAZY_ORT_CHILD";
+        if let Some(mode) = std::env::var_os(CHILD) {
+            use crate::backend_selection::{BackendDevice, DeviceType, select_backend};
+            use crate::mlcontext::{MLContextOptions, MLPowerPreference};
+            let options = MLContextOptions::new(MLPowerPreference::Default, false);
+            let options = if mode == "device" {
+                options.with_rustnn_device_hint(BackendDevice::BurnCpu)
+            } else {
+                options
+            };
+            let selected = select_backend(&options).unwrap();
+            if mode == "device" {
+                assert_eq!(selected, BackendDevice::BurnCpu);
+            } else {
+                assert_eq!(
+                    selected,
+                    BackendDevice::Coreml {
+                        device_type: DeviceType::Cpu
+                    }
+                );
+            }
+            assert!(
+                ENVIRONMENT.read().unwrap().is_none(),
+                "ORT discovery was attempted unnecessarily"
+            );
+            let error = ensure_ort_initialized().expect_err("invalid runtime path");
+            assert!(error.to_string().contains("missing-onnxruntime"));
+            return;
+        }
+        // CoreML takes the CPU request first wherever selection has it compiled in.
+        let coreml = crate::backend_selection::Backend::compiled()
+            .contains(&crate::backend_selection::Backend::Coreml);
+        let modes = ["device"].into_iter().chain(coreml.then_some("coreml"));
+        let dir = tempfile::tempdir().unwrap();
+        for mode in modes {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "executors::onnx::tests::test_ort_discovery_waits_for_backend_selection",
+                    "--nocapture",
+                ])
+                .env(CHILD, mode)
+                .env("ORT_DYLIB_PATH", dir.path().join("missing-onnxruntime"))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{mode}: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn test_missing_runtime_returns_consistent_errors() {
+        const CHILD: &str = "RUSTNN_TEST_MISSING_ORT_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let first = ensure_ort_initialized().expect_err("missing library");
+            let second = ensure_ort_initialized().expect_err("cached failure");
+            assert_eq!(
+                crate::error::format_error_chain(&first),
+                crate::error::format_error_chain(&second)
+            );
+            assert!(first.to_string().contains("missing-onnxruntime"));
+            assert!(crate::error::format_error_chain(&first).contains("missing-onnxruntime"));
+            use crate::mlcontext::ListDevices;
+            assert!(crate::backends::ort::OrtContext::list_devices().is_empty());
+            use crate::mlcontext::{Backend, MLContext, MLContextOptions, MLPowerPreference};
+            let options = MLContextOptions::new(MLPowerPreference::Default, false)
+                .with_rustnn_backend_hint(Backend::Onnx);
+            let error =
+                MLContext::create(&options).expect_err("missing runtime must fail selection");
+            assert!(matches!(
+                error,
+                crate::error::Error::NoBackendAvailableForBackendHint { .. }
+            ));
+            assert!(error.to_string().contains("missing-onnxruntime"));
+            assert!(
+                crate::error::format_error_chain(&error).contains("missing-onnxruntime"),
+                "{error}"
+            );
+            let automatic =
+                MLContext::create(&MLContextOptions::new(MLPowerPreference::Default, false));
+            #[cfg(feature = "burn-cpu-runtime")]
+            assert!(
+                automatic.is_ok(),
+                "automatic selection must fall back to Burn CPU"
+            );
+            #[cfg(not(any(
+                feature = "burn-cpu-runtime",
+                feature = "coreml-runtime",
+                feature = "litert-runtime"
+            )))]
+            assert!(
+                crate::error::format_error_chain(&automatic.expect_err("no runtime available"))
+                    .contains("missing-onnxruntime")
+            );
+            return;
+        }
+
+        // Isolate process-global ort state and avoid mutating this process's environment.
+        let dir = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "executors::onnx::tests::test_missing_runtime_returns_consistent_errors",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("ORT_DYLIB_PATH", dir.path().join("missing-onnxruntime"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child failed: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

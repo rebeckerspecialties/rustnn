@@ -8,6 +8,10 @@
 //! required operands and arguments; optional operand fields use [`crate::operator_options::OperandIndex`].
 //! Shape inference runs when an operation is recorded, so shape errors surface immediately as
 //! [`GraphBuilderError::ShapeInferenceError`].
+//! Allowed operand types and `SameAs` relationships are checked centrally; violations
+//! return [`GraphBuilderError::AllowedDataTypes`]. The context's
+//! [`crate::mlcontextoptions::MLContextOptions::with_rustnn_bypass_allowed_data_types_checks`]
+//! setting skips these type checks with warnings, while preserving shape validation.
 //!
 //! [`MLGraphBuilder::new`] binds the builder to an [`MLContext`] and [`MLGraphBuilder::build`]
 //! compiles for that context's backend. [`MLGraphBuilder::new_uncompiled`] records a graph
@@ -21,7 +25,9 @@ use bytemuck::NoUninit;
 use log::{debug, trace};
 use webnn_graph::serialize::SerializeOptions;
 
-use crate::error::{GraphBuilderError, GraphError, ShapeInferenceError};
+use crate::error::{
+    GraphBuilderError, GraphError, QuantizationParameterError, ShapeInferenceError,
+};
 use crate::graph::{Dimension, get_static_or_max_size, to_dimension_vector};
 use crate::graph_recorder::GraphRecorder;
 use crate::mlcontext::{MLGraph, MLNamedOperands, MLOperand, MLOperandDescriptor, MLTensor};
@@ -37,14 +43,13 @@ use crate::operator_options::{
     MLUnsqueezeOptions, OperandIndex,
 };
 use crate::shape_inference::{
-    InputLayout, ReduceOptions, SplitSpec, infer_concat_shape_dimensions,
-    infer_conv_transpose2d_shape, infer_conv2d_shape, infer_expand_shape_dimensions,
-    infer_gather_shape_dimensions, infer_gemm_shape_dimensions, infer_global_pool_shape,
-    infer_matmul_shape_dimensions, infer_pad_shape, infer_pool2d_shape_dimensions,
-    infer_prelu_shape, infer_reduce_shape_dimensions, infer_resample2d_shape,
-    infer_scatter_elements_shape, infer_scatter_nd_shape, infer_slice_shape, infer_split_shapes,
-    infer_squeeze_shape, infer_tile_shape, infer_transpose_shape_dimensions,
-    infer_triangular_shape, infer_unsqueeze_shape_dimensions,
+    ReduceOptions, SplitSpec, infer_concat_shape_dimensions, infer_conv_transpose2d_shape,
+    infer_conv2d_shape, infer_expand_shape_dimensions, infer_gather_shape_dimensions,
+    infer_gemm_shape_dimensions, infer_matmul_shape_dimensions, infer_pad_shape,
+    infer_pool2d_shape_dimensions, infer_prelu_shape, infer_reduce_shape_dimensions,
+    infer_resample2d_shape, infer_scatter_elements_shape, infer_scatter_nd_shape,
+    infer_slice_shape, infer_split_shapes, infer_squeeze_shape, infer_tile_shape,
+    infer_transpose_shape_dimensions, infer_triangular_shape, infer_unsqueeze_shape_dimensions,
 };
 use crate::webnn_json::to_graph_json;
 use crate::{DataType, Operand, OperandDescriptor, OperandKind, Operation};
@@ -99,30 +104,6 @@ fn get_operands<'graph>(
         .collect()
 }
 
-fn check_same_data_type(
-    inputs: &[MLOperand],
-    operation: &Operation,
-    operands: &[&Operand],
-) -> Result<DataType> {
-    let data_type = operands[0].descriptor.data_type;
-    if operands
-        .iter()
-        .skip(1)
-        .any(|o| o.descriptor.data_type != data_type)
-    {
-        return Err(Box::new(ShapeInferenceError::InconsistentDataTypes {
-            operation: operation.clone(),
-            inputs: inputs
-                .iter()
-                .copied()
-                .zip(operands.iter().map(|&o| o.clone()))
-                .collect(),
-        })
-        .into());
-    }
-    Ok(data_type)
-}
-
 fn slice_shape(
     input: MLOperand,
     operation: &Operation,
@@ -170,7 +151,7 @@ fn concat_shape(
     graph: &GraphInfo,
 ) -> Result<OperandDescriptor> {
     let operands = get_operands(inputs, graph)?;
-    let data_type = check_same_data_type(inputs, operation, &operands)?;
+    let data_type = operands[0].descriptor.data_type;
 
     let shape = if operands.iter().all(|s| s.descriptor.shape.is_empty()) && axis == 0 {
         vec![Dimension::Static(operands.len() as u32)]
@@ -263,7 +244,7 @@ fn matmul_shape(
 ) -> Result<OperandDescriptor> {
     let a_op = get_operand(a, graph)?;
     let b_op = get_operand(b, graph)?;
-    let data_type = check_same_data_type(&[a, b], operation, &[a_op, b_op])?;
+    let data_type = a_op.descriptor.data_type;
     let shape = infer_shape_err(
         "matmul",
         operation,
@@ -285,7 +266,7 @@ fn gemm_shape(
 ) -> Result<OperandDescriptor> {
     let a_op = get_operand(a, graph)?;
     let b_op = get_operand(b, graph)?;
-    let data_type = check_same_data_type(&[a, b], operation, &[a_op, b_op])?;
+    let data_type = a_op.descriptor.data_type;
     let opts = options.cloned().unwrap_or_default();
     let mut shape = infer_shape_err(
         "gemm",
@@ -442,8 +423,6 @@ fn scatter_nd_shape(
     let indices_op = get_operand(indices, graph)?;
     let updates_op = get_operand(updates, graph)?;
 
-    check_same_data_type(&[input, updates], operation, &[input_op, updates_op])?;
-
     let fully_static =
         |shape: &[Dimension]| shape.iter().all(|d| matches!(d, Dimension::Static(_)));
     if fully_static(&input_op.descriptor.shape)
@@ -476,8 +455,6 @@ fn scatter_elements_shape(
     let input_op = get_operand(input, graph)?;
     let indices_op = get_operand(indices, graph)?;
     let updates_op = get_operand(updates, graph)?;
-
-    check_same_data_type(&[input, updates], operation, &[input_op, updates_op])?;
 
     let fully_static =
         |shape: &[Dimension]| shape.iter().all(|d| matches!(d, Dimension::Static(_)));
@@ -553,7 +530,7 @@ fn argminmax_shape(
         infer_reduce_shape_dimensions(&operand.descriptor.shape, &reduce_opts),
     )?;
     Ok(OperandDescriptor {
-        data_type: opts.output_data_type.into(),
+        data_type: opts.output_data_type,
         shape,
         pending_permutation: vec![],
     })
@@ -679,33 +656,6 @@ fn pool2d_shape(
             o.output_sizes.as_deref(),
             o.output_shape_rounding.eq_ignore_ascii_case("ceil"),
         ),
-    )?;
-    Ok(OperandDescriptor {
-        data_type: operand.descriptor.data_type,
-        shape,
-        pending_permutation: vec![],
-    })
-}
-
-fn global_pool_shape(
-    input: MLOperand,
-    operation: &Operation,
-    options: Option<&MLPool2dOptions>,
-    graph: &GraphInfo,
-) -> Result<OperandDescriptor> {
-    let operand = get_operand(input, graph)?;
-    let default_pool = MLPool2dOptions::default();
-    let o = options.unwrap_or(&default_pool);
-    let layout_enum = if o.layout.eq_ignore_ascii_case("nhwc") {
-        InputLayout::Nhwc
-    } else {
-        InputLayout::Nchw
-    };
-    let shape = infer_shape_err(
-        "globalPool",
-        operation,
-        infer_global_pool_shape(&shape_dims_u32(&operand.descriptor.shape), layout_enum)
-            .map(|v| to_dimension_vector(&v)),
     )?;
     Ok(OperandDescriptor {
         data_type: operand.descriptor.data_type,
@@ -876,20 +826,6 @@ fn where_shape(
     graph: &GraphInfo,
 ) -> Result<OperandDescriptor> {
     let operands = get_operands(inputs, graph)?;
-    if operands[0].descriptor.data_type != DataType::Uint8 {
-        return Err(Box::new(ShapeInferenceError::NonUint8Condition {
-            operation: operation.clone(),
-            inputs: inputs
-                .iter()
-                .copied()
-                .zip(operands.iter().map(|&o| o.clone()))
-                .collect(),
-        })
-        .into());
-    }
-
-    check_same_data_type(&inputs[1..], operation, &operands[1..])?;
-
     let mut output_shape = crate::shape_inference::broadcast_shapes_dimensions(
         &operands[1].descriptor.shape,
         &operands[2].descriptor.shape,
@@ -934,8 +870,6 @@ fn same_shape(
     graph: &GraphInfo,
 ) -> Result<OperandDescriptor> {
     let operands = get_operands(inputs, graph)?;
-
-    check_same_data_type(inputs, operation, &operands)?;
 
     let mut output_descriptor = operands[0].descriptor.clone();
     for op in operands.iter().skip(1) {
@@ -990,7 +924,7 @@ fn cast_shape(
 ) -> Result<OperandDescriptor> {
     let operand = get_operand(input, graph)?;
     Ok(OperandDescriptor {
-        data_type: data_type.into(),
+        data_type,
         shape: operand.descriptor.shape.clone(),
         pending_permutation: vec![],
     })
@@ -999,10 +933,13 @@ fn cast_shape(
 /// WebNN: output descriptor uses zeroPoint's dataType and input's shape.
 fn quantize_linear_shape(
     input: MLOperand,
+    scale: MLOperand,
     zero_point: Option<u32>,
+    operation: &Operation,
     graph: &GraphInfo,
 ) -> Result<OperandDescriptor> {
     let input_op = get_operand(input, graph)?;
+    validate_quantization_parameters(input, scale, zero_point, operation, graph, true)?;
     let data_type = match zero_point {
         Some(zp) => {
             get_operand(MLOperand { id: zp as usize }, graph)?
@@ -1022,15 +959,86 @@ fn quantize_linear_shape(
 fn dequantize_linear_shape(
     input: MLOperand,
     scale: MLOperand,
+    zero_point: Option<u32>,
+    operation: &Operation,
     graph: &GraphInfo,
 ) -> Result<OperandDescriptor> {
     let input_op = get_operand(input, graph)?;
     let scale_op = get_operand(scale, graph)?;
+    validate_quantization_parameters(input, scale, zero_point, operation, graph, false)?;
     Ok(OperandDescriptor {
         data_type: scale_op.descriptor.data_type,
         shape: input_op.descriptor.shape.clone(),
         pending_permutation: vec![],
     })
+}
+
+fn validate_quantization_parameters(
+    input: MLOperand,
+    scale: MLOperand,
+    zero_point: Option<u32>,
+    operation: &Operation,
+    graph: &GraphInfo,
+    is_quantize: bool,
+) -> Result<()> {
+    let input = &get_operand(input, graph)?.descriptor;
+    let scale = &get_operand(scale, graph)?.descriptor;
+    let zero_point = zero_point
+        .map(|id| get_operand(MLOperand { id: id as usize }, graph))
+        .transpose()?
+        .map(|operand| &operand.descriptor);
+    check_quantization_parameters(input, scale, zero_point).map_err(|source| {
+        Box::new(ShapeInferenceError::InferError {
+            op_name: if is_quantize {
+                "quantizeLinear"
+            } else {
+                "dequantizeLinear"
+            },
+            operation: operation.clone(),
+            source: GraphError::QuantizationParameters {
+                operation: operation.display_name(),
+                source,
+            },
+        })
+        .into()
+    })
+}
+
+pub(crate) fn check_quantization_parameters(
+    input: &OperandDescriptor,
+    scale: &OperandDescriptor,
+    zero_point: Option<&OperandDescriptor>,
+) -> std::result::Result<(), QuantizationParameterError> {
+    use QuantizationParameterError as E;
+    if let Some(zero_point) = zero_point
+        && zero_point.shape != scale.shape
+    {
+        return Err(E::ZeroPointShapeMismatch {
+            zero_point: zero_point.shape.clone(),
+            scale: scale.shape.clone(),
+        });
+    }
+    if scale.shape.len() != input.shape.len() {
+        return Err(E::ScaleRankMismatch {
+            scale_rank: scale.shape.len(),
+            input_rank: input.shape.len(),
+        });
+    }
+    for (axis, (&scale_dim, &input_dim)) in scale
+        .static_or_max_shape()
+        .iter()
+        .zip(input.static_or_max_shape().iter())
+        .enumerate()
+    {
+        if scale_dim == 0 || (input_dim != 0 && input_dim % scale_dim != 0) {
+            return Err(E::ScaleDoesNotDivideInput {
+                axis,
+                scale_dim,
+                input_dim,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Generates `fn_name(input)` / `fn_name(input, extra, …)` and matching `_with_options` on `MLGraphBuilder`.
@@ -1436,8 +1444,27 @@ fn infer_descriptors_unchecked(
 pub(crate) fn infer_operation_descriptors(
     operation: &Operation,
     graph: &GraphInfo,
+    bypass_allowed_data_types_checks: bool,
+    allow_int4_uint4: bool,
 ) -> Result<Vec<OperandDescriptor>> {
+    for (_, id) in crate::operation_type_support::named_input_operands(operation) {
+        get_operand(MLOperand { id: id as usize }, graph)?;
+    }
+    crate::operation_type_support::check_allowed_data_types_with_policy(
+        operation,
+        graph,
+        bypass_allowed_data_types_checks,
+        allow_int4_uint4,
+    )?;
     let descriptors = infer_descriptors_unchecked(operation, graph)?;
+    if !bypass_allowed_data_types_checks {
+        crate::operation_type_support::check_output_data_types(
+            operation,
+            graph,
+            &descriptors,
+            allow_int4_uint4,
+        )?;
+    }
     let expected = operation.output_operands().len();
     if descriptors.len() != expected {
         return Err(GraphBuilderError::InconsistentGraphInfo {
@@ -1795,15 +1822,6 @@ fn shape_inference_single_output(
             options.as_ref(),
             graph,
         ),
-        Operation::GlobalAveragePool { input, options, .. }
-        | Operation::GlobalMaxPool { input, options, .. } => global_pool_shape(
-            MLOperand {
-                id: *input as usize,
-            },
-            operation,
-            options.as_ref(),
-            graph,
-        ),
         Operation::ReduceSum { input, options, .. }
         | Operation::ReduceMean { input, options, .. }
         | Operation::ReduceMax { input, options, .. }
@@ -1962,21 +1980,35 @@ fn shape_inference_single_output(
             graph,
         ),
         Operation::QuantizeLinear {
-            input, zero_point, ..
+            input,
+            scale,
+            zero_point,
+            ..
         } => quantize_linear_shape(
-            MLOperand {
-                id: *input as usize,
-            },
-            *zero_point,
-            graph,
-        ),
-        Operation::DequantizeLinear { input, scale, .. } => dequantize_linear_shape(
             MLOperand {
                 id: *input as usize,
             },
             MLOperand {
                 id: *scale as usize,
             },
+            *zero_point,
+            operation,
+            graph,
+        ),
+        Operation::DequantizeLinear {
+            input,
+            scale,
+            zero_point,
+            ..
+        } => dequantize_linear_shape(
+            MLOperand {
+                id: *input as usize,
+            },
+            MLOperand {
+                id: *scale as usize,
+            },
+            *zero_point,
+            operation,
             graph,
         ),
         Operation::Shape { input, .. } => shape_op_shape(
@@ -2035,6 +2067,23 @@ impl<'context, 'builder> MLGraphBuilder<'context, 'builder> {
         }
     }
 
+    /// Record a backend-independent graph with context data type policies.
+    ///
+    /// Only allowed-type bypass and packed 4-bit settings are used; this creates
+    /// no backend. The other contracts of [`Self::new_uncompiled`] apply.
+    pub fn new_uncompiled_with_options(
+        options: &crate::mlcontextoptions::MLContextOptions,
+    ) -> MLGraphBuilder<'static, 'static> {
+        MLGraphBuilder {
+            backend: Box::new(UncompiledBackendBuilder),
+            recorder: Some(
+                GraphRecorder::new()
+                    .with_bypass_allowed_data_types_checks(options.bypass_allowed_data_types_checks)
+                    .with_allow_int4_uint4(options.allow_int4_uint4),
+            ),
+        }
+    }
+
     /// Create a builder whose [`Self::build`] compiles for the backend of `context`.
     /// <https://www.w3.org/TR/webnn/#api-mlgraphbuilder-constructor>
     pub fn new(context: &'_ mut MLContext<'context>) -> crate::error::Result<Self>
@@ -2044,7 +2093,11 @@ impl<'context, 'builder> MLGraphBuilder<'context, 'builder> {
         let backend = context.backend.create_builder()?;
         Ok(Self {
             backend,
-            recorder: Some(GraphRecorder::new()),
+            recorder: Some(
+                GraphRecorder::new()
+                    .with_bypass_allowed_data_types_checks(context.bypass_allowed_data_types_checks)
+                    .with_allow_int4_uint4(context.allow_int4_uint4),
+            ),
         })
     }
 
@@ -2325,7 +2378,6 @@ impl<'context, 'builder> MLGraphBuilder<'context, 'builder> {
                 data: bytemuck::cast_slice(values.as_slice()).to_vec(),
                 label: None,
             },
-            Some(id.to_string()),
         );
         Ok(MLOperand { id: id as usize })
     }
@@ -2371,7 +2423,6 @@ impl<'context, 'builder> MLGraphBuilder<'context, 'builder> {
             None,
             descriptor.into(),
             crate::ConstantData { data, label: None },
-            Some(id.to_string()),
         );
         Ok(MLOperand { id: id as usize })
     }
@@ -3003,22 +3054,6 @@ impl<'context, 'builder> MLGraphBuilder<'context, 'builder> {
         /// <https://www.w3.org/TR/webnn/#api-mlgraphbuilder-pool2d-l2>
         l2_pool2d, l2_pool2d_with_options, L2Pool2d, MLPool2dOptions);
     impl_unary_op!(
-        /// Average pooling over the whole spatial extent (kept from earlier WebNN drafts; equals `average_pool2d` with the default window).
-        /// <https://www.w3.org/TR/webnn/#api-mlgraphbuilder-pool2d-average>
-        global_average_pool,
-        global_average_pool_with_options,
-        GlobalAveragePool,
-        MLPool2dOptions
-    );
-    impl_unary_op!(
-        /// Max pooling over the whole spatial extent (kept from earlier WebNN drafts; equals `max_pool2d` with the default window).
-        /// <https://www.w3.org/TR/webnn/#api-mlgraphbuilder-pool2d-max>
-        global_max_pool,
-        global_max_pool_with_options,
-        GlobalMaxPool,
-        MLPool2dOptions
-    );
-    impl_unary_op!(
         /// Sum over `axes` (default: all).
         /// <https://www.w3.org/TR/webnn/#api-mlgraphbuilder-reduce>
         reduce_sum,
@@ -3169,6 +3204,11 @@ impl<'context, 'builder> MLGraphBuilder<'context, 'builder> {
     );
 
     /// Concatenates `inputs` along `axis`; all other dimensions must match.
+    ///
+    /// All inputs must have the same data type. A mismatch returns
+    /// [`crate::error::AllowedDataTypesError::InconsistentConcatInput`] with the
+    /// zero-based input index and expected and actual types; cast inputs explicitly
+    /// to a common type. The context's type-check bypass also bypasses this check.
     /// <https://www.w3.org/TR/webnn/#api-mlgraphbuilder-concat>
     pub fn concat(&mut self, inputs: &[MLOperand], axis: u32) -> Result<MLOperand> {
         self.concat_with_options(inputs, axis, MLOperatorOptions::default())
@@ -3357,6 +3397,45 @@ mod test {
     };
 
     #[test]
+    fn concat_reports_mismatched_input_types() {
+        use crate::error::{AllowedDataTypesError, GraphBuilderError};
+        use crate::operator_enums::MLOperandDataType;
+
+        for shape in [vec![2], vec![]] {
+            let mut builder = MLGraphBuilder::new_uncompiled();
+            let a = builder
+                .input(
+                    "a",
+                    &MLOperandDescriptor::new(MLOperandDataType::Float32, shape.clone()),
+                )
+                .unwrap();
+            let b = builder
+                .input(
+                    "b",
+                    &MLOperandDescriptor::new(MLOperandDataType::Int32, shape),
+                )
+                .unwrap();
+            let error = builder.concat(&[a, a, b], 0).unwrap_err();
+            assert!(matches!(
+                error,
+                GraphBuilderError::AllowedDataTypes(
+                    AllowedDataTypesError::InconsistentConcatInput {
+                        input_index: 2,
+                        expected_dtype: MLOperandDataType::Float32,
+                        used_dtype: MLOperandDataType::Int32,
+                    }
+                )
+            ));
+            assert_eq!(
+                error.to_string(),
+                "concat input 2 has data type Int32, but input 0 has Float32; all concat inputs must have the same data type (cast inputs explicitly)"
+            );
+            // A rejected operation leaves the builder usable.
+            builder.concat(&[a, a], 0).unwrap();
+        }
+    }
+
+    #[test]
     fn conv2d_bias_through_options_uses_operand_index() {
         use crate::operator_options::MLConv2dOptions;
         use crate::operators::Operation;
@@ -3434,7 +3513,7 @@ mod test {
 
     #[test]
     fn add_inputs() {
-        let _ = pretty_env_logger::try_init();
+        crate::instrumentation::test_support::init_subscriber();
         let context = MLContext::create(&MLContextOptions::new(MLPowerPreference::Default, true));
         if matches!(context, Err(crate::error::Error::NoBackendAvailable { .. })) {
             return;
@@ -3479,7 +3558,7 @@ mod test {
 
     #[test]
     fn unused_incompatible_inputs() {
-        let _ = pretty_env_logger::try_init();
+        crate::instrumentation::test_support::init_subscriber();
         let context = MLContext::create(&MLContextOptions::new(MLPowerPreference::Default, true));
         if matches!(context, Err(crate::error::Error::NoBackendAvailable { .. })) {
             return;
@@ -3572,7 +3651,7 @@ mod test {
 
     #[test]
     fn add_mat_plus_scalar() {
-        let _ = pretty_env_logger::try_init();
+        crate::instrumentation::test_support::init_subscriber();
         let context = MLContext::create(&MLContextOptions::new(MLPowerPreference::Default, true));
         if matches!(context, Err(crate::error::Error::NoBackendAvailable { .. })) {
             return;
@@ -3652,7 +3731,7 @@ mod test {
 
     #[test]
     fn quantize_dequantize_linear_output_dtype() {
-        let _ = pretty_env_logger::try_init();
+        crate::instrumentation::test_support::init_subscriber();
         let context = MLContext::create(&MLContextOptions::new(MLPowerPreference::Default, true));
         if matches!(context, Err(crate::error::Error::NoBackendAvailable { .. })) {
             return;
@@ -3674,17 +3753,21 @@ mod test {
             crate::operator_enums::MLOperandDataType::Uint8,
             [2, 3].to_vec(),
         );
-        let scalar_f32 = MLOperandDescriptor::new(
+        let scale_desc = MLOperandDescriptor::new(
             crate::operator_enums::MLOperandDataType::Float32,
-            [].to_vec(),
+            [1, 1].to_vec(),
         );
-        let scalar_u8 =
-            MLOperandDescriptor::new(crate::operator_enums::MLOperandDataType::Uint8, [].to_vec());
+        let zero_point_desc = MLOperandDescriptor::new(
+            crate::operator_enums::MLOperandDataType::Uint8,
+            [1, 1].to_vec(),
+        );
 
         let mut builder = MLGraphBuilder::new(&mut context).unwrap();
         let x = builder.input("x", &float_desc).unwrap();
-        let scale = builder.constant_from_slice(&scalar_f32, &[0.5f32]).unwrap();
-        let zero_point = builder.constant_from_slice(&scalar_u8, &[128u8]).unwrap();
+        let scale = builder.constant_from_slice(&scale_desc, &[0.5f32]).unwrap();
+        let zero_point = builder
+            .constant_from_slice(&zero_point_desc, &[128u8])
+            .unwrap();
         let q = builder
             .quantize_linear_with_zeropoint(x, scale, zero_point)
             .unwrap();
@@ -3710,7 +3793,7 @@ mod test {
 
     #[test]
     fn rustnn_save_webnn_round_trips_through_loader() {
-        let _ = pretty_env_logger::try_init();
+        crate::instrumentation::test_support::init_subscriber();
         let context = MLContext::create(&MLContextOptions::new(MLPowerPreference::Default, true));
         if matches!(context, Err(crate::error::Error::NoBackendAvailable { .. })) {
             return;
@@ -3765,8 +3848,10 @@ mod test {
 
     #[test]
     fn rustnn_save_webnn_round_trips_packed_4bit_constants_and_executes() {
-        let _ = pretty_env_logger::try_init();
-        let context = MLContext::create(&MLContextOptions::new(MLPowerPreference::Default, false));
+        crate::instrumentation::test_support::init_subscriber();
+        let options = MLContextOptions::new(MLPowerPreference::Default, false)
+            .with_rustnn_allow_int4_uint4(true);
+        let context = MLContext::create(&options);
         if matches!(context, Err(crate::error::Error::NoBackendAvailable { .. })) {
             return;
         }
@@ -3828,7 +3913,8 @@ mod test {
             safetensors::Dtype::F32
         );
 
-        let loaded = crate::load_graph_from_path(&webnn_path).unwrap();
+        let loaded =
+            crate::loader::load_graph_from_path_with_options(&webnn_path, &options).unwrap();
         assert_eq!(
             loaded.operands[0].descriptor.data_type,
             crate::graph::DataType::Uint4
@@ -3856,7 +3942,7 @@ mod test {
 
     #[test]
     fn rustnn_save_webnn_emits_named_constant_weight_ref() {
-        let _ = pretty_env_logger::try_init();
+        crate::instrumentation::test_support::init_subscriber();
         let context = MLContext::create(&MLContextOptions::new(MLPowerPreference::Default, true));
         if matches!(context, Err(crate::error::Error::NoBackendAvailable { .. })) {
             return;
@@ -3893,7 +3979,7 @@ mod test {
 
     #[test]
     fn rustnn_save_webnn_rejects_output_name_colliding_with_input() {
-        let _ = pretty_env_logger::try_init();
+        crate::instrumentation::test_support::init_subscriber();
         let context = MLContext::create(&MLContextOptions::new(MLPowerPreference::Default, true));
         if matches!(context, Err(crate::error::Error::NoBackendAvailable { .. })) {
             return;
@@ -3934,7 +4020,7 @@ mod test {
 
     #[test]
     fn rustnn_save_webnn_rejects_duplicate_output_operand() {
-        let _ = pretty_env_logger::try_init();
+        crate::instrumentation::test_support::init_subscriber();
         let context = MLContext::create(&MLContextOptions::new(MLPowerPreference::Default, true));
         if matches!(context, Err(crate::error::Error::NoBackendAvailable { .. })) {
             return;
@@ -3973,7 +4059,7 @@ mod test {
 
     #[test]
     fn rustnn_saved_shape_operations_reload_and_execute() {
-        let _ = pretty_env_logger::try_init();
+        crate::instrumentation::test_support::init_subscriber();
         let context = MLContext::create(&MLContextOptions::new(MLPowerPreference::Default, false));
         if matches!(context, Err(crate::error::Error::NoBackendAvailable { .. })) {
             return;
@@ -4071,7 +4157,7 @@ mod test {
 
     #[test]
     fn rustnn_saved_gemm_bias_reloads_by_operand_name_and_executes() {
-        let _ = pretty_env_logger::try_init();
+        crate::instrumentation::test_support::init_subscriber();
         let context = MLContext::create(&MLContextOptions::new(MLPowerPreference::Default, false));
         if matches!(context, Err(crate::error::Error::NoBackendAvailable { .. })) {
             return;
@@ -4150,7 +4236,7 @@ mod test {
 
     #[test]
     fn rustnn_saved_split_outputs_reload_and_execute() {
-        let _ = pretty_env_logger::try_init();
+        crate::instrumentation::test_support::init_subscriber();
         let context = MLContext::create(&MLContextOptions::new(MLPowerPreference::Default, false));
         if matches!(context, Err(crate::error::Error::NoBackendAvailable { .. })) {
             return;

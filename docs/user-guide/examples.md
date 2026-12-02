@@ -10,8 +10,9 @@ fast.
 |---|---|---|
 | `fast_style_transfer_builder_api.rs` | Builds the fast style transfer network with the builder API (`conv2d`, `conv_transpose2d`, instance normalization with a fallback composed from reductions, `pad`), downloads the weights from the WebNN test-data repository, and pipelines inferences over pre-allocated tensors | `cargo run --release --features native-examples,onnx-runtime --example fast_style_transfer_builder_api -- --input photo.jpg --output styled.png` |
 | `smollm_mlcontext.rs` | Text generation with SmolLM-135M from an onnx2webnn export: loads `.webnn` plus weights, uses dynamic tensor shapes for the KV cache (`rustnn_set_tensor_capacity`, `rustnn_resize_tensor`) and a tokenizer | `cargo run --release --features native-examples,onnx-runtime,dynamic-inputs --example smollm_mlcontext -- --model model.webnn --tokenizer tokenizer.json --max-new-tokens 32` |
+| `smollm2_coreml.rs` | SmolLM2-135M-Instruct on Core ML from the Hugging Face checkpoint: authors the quantized float16 decode graph with the builder API, carries the key/value window as an `MLState`, and reports build time, decode rate, memory and a token hash; `smollm2_coreml_device.rs` is the same program as a static library for the iOS and watchOS app host. See [SmolLM2 on Apple devices](smollm2-on-apple-devices.md) | `cargo run --release --no-default-features --features native-examples,coreml-runtime,coreml-export,dynamic-inputs --example smollm2_coreml -- --checkpoint smollm2 --bundle smollm2-bundle` |
 | `resnet50_webnn_rust.rs` | ResNet-50 classification and a latency benchmark from a `.webnn` export, with ImageNet preprocessing of a JPEG or PNG input | `cargo run --release --features onnx-runtime --example resnet50_webnn_rust -- --model resnet50_Opset16.webnn --input cat.jpg --labels examples/imagenet_classes.txt --bench` |
-| `gpt2_webnn_rust.rs`, `smollm_webnn_rust.rs` | Older generation loops built on the legacy executor path (`ConverterRegistry` plus `run_onnx_with_inputs`) instead of `MLContext` | `cargo run --features onnx-runtime --example smollm_webnn_rust -- --help` |
+| `gpt2_webnn_rust.rs` | Older generation loops built on the legacy executor path (`ConverterRegistry` plus `run_onnx_with_inputs`) instead of `MLContext` |  |
 
 Replace `onnx-runtime` with `trtx-runtime` to run the same programs on TensorRT-RTX. All of
 them accept `--help`.
@@ -28,9 +29,7 @@ Where the models come from:
 Other files in `examples/`:
 
 - `sample_graph.webnn`, `sample_graph.json`, `toy_transformer.webnn`, `toy_transformer.json`:
-  small graphs for the CLI and for `load_graph_from_path`.
-- `mobilenetv2_manifest.json`, `mobilenetv2.weights`, `mobilenetv2_weights/`: a MobileNetV2
-  weight set in the `manifest.json` plus `.weights` layout that the loader resolves.
+  small graphs for `load_graph_from_path`.
 - `imagenet_classes.txt`, `images/test.jpg`, `sample_text.txt`: inputs for the examples.
 - `experimental/*.py`: Python scripts that run the exported ONNX models through ONNX Runtime
   for parity checks. They do not use rustnn.
@@ -158,8 +157,10 @@ The selection order and the per-backend requirements are described in [Backends]
 ### CoreML KV-cache benchmark
 
 `examples/coreml_kv_benchmark.rs` compares the byte-buffer reference path (`baseline`),
-persistent native arrays (`persistent`), and optional output backings (`backings`). It uses
-real `MLContext` dispatch and distinct ping-pong cache tensors.
+persistent native arrays (`persistent`), optional output backings (`backings`) and the cache
+carried inside the model as an `MLState` (`state`, `CoremlOptions::carried_state_pairs`). It
+uses real `MLContext` dispatch; the first three modes bind distinct ping-pong cache tensors,
+and `state` binds no cache tensor at all.
 
 Run `make benchmark-coreml-kv` on macOS without downloading a model or applying
 other patches. The default workload builds fixed-window FP32 attention using
@@ -167,7 +168,10 @@ slice/concat, two matmuls and softmax. Each mode checks all 256 steps against an
 independent f64 attention oracle and exact cache contents, then measures a second
 pass without oracle computation or cache inspection. Every mode binds the previous
 KV outputs directly as the next inputs; the baseline reports its backend copies
-without adding an application-level read/write round trip. Regressions check that
+without adding an application-level read/write round trip. The `state` mode cannot read
+its cache back, so it is checked on the attention output alone; the workload's cache values
+are exact in the float16 state storage. `state` is a mode of the self-contained workload
+only. Regressions check that
 the measured pass reads only the attention output and writes only the new tokens.
 Its JSON includes per-mode timings and host/native copy counters. This is a storage
 benchmark, not language-model
