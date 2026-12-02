@@ -484,6 +484,20 @@ struct CoremlFeatureAliases<'a> {
     constant_copies: HashMap<String, CoremlConstantCopy<'a>>,
 }
 
+impl CoremlFeatureAliases<'_> {
+    /// No renamed features, passthroughs or constant copies: the bindings of a Pipeline
+    /// that the shim loads child by child, which has no alias metadata to read.
+    fn none() -> Self {
+        Self {
+            inputs: HashMap::new(),
+            outputs: HashMap::new(),
+            passthroughs: HashMap::new(),
+            compact_input_views: Vec::new(),
+            constant_copies: HashMap::new(),
+        }
+    }
+}
+
 struct CoremlConstantCopy<'a> {
     descriptor: OperandDescriptor,
     bytes: CoremlConstantBytes<'a>,
@@ -1128,13 +1142,7 @@ unsafe fn load_compiled_dir(
         // A Pipeline loaded child by child is the shim's own feature-forwarding object, not
         // an `MLModel` with a model description, and carries no alias metadata.
         let aliases = if plan.is_some() {
-            Ok(CoremlFeatureAliases {
-                inputs: HashMap::new(),
-                outputs: HashMap::new(),
-                passthroughs: HashMap::new(),
-                compact_input_views: Vec::new(),
-                constant_copies: HashMap::new(),
-            })
+            Ok(CoremlFeatureAliases::none())
         } else {
             unsafe { model_aliases(model, weights.as_ref()) }
         };
