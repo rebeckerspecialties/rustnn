@@ -5,12 +5,12 @@
 | Tool | Notes |
 |---|---|
 | Rust | `rust-toolchain.toml` pins the channel (1.97.0 at the time of writing) with `rustfmt` and `clippy`; rustup installs it on first use. The CI workflows pin the same version, so bump them together |
-| `protoc` | Required: `build.rs` compiles the ONNX and CoreML protobuf schemas. Linux `apt-get install protobuf-compiler`, macOS `brew install protobuf`, Windows `winget install Google.Protobuf` |
+| `protoc` | Required: `build.rs` compiles the CoreML protobuf schemas, and `webnn-onnx-utils` the ONNX one (default `onnx` feature). Linux `apt-get install protobuf-compiler`, macOS `brew install protobuf`, Windows `winget install Google.Protobuf` |
 | `flatc` | Required for `litert-runtime` (TFLite schema). CI downloads the flatbuffers release binary; macOS `brew install flatbuffers` |
 | Node.js | WPT corpus fetch and evaluation (`scripts/fetch_wpt.mjs`, `scripts/wpt_bridge/`) |
-| Python 3 | Only for MkDocs (`pip install -r docs/requirements.txt`) and `scripts/generate_backend_operator_report.py` |
-| libclang | `trtx-runtime`: the `trtx-sys` crate generates bindings with autocxx; set `LIBCLANG_PATH` if it is not found |
-| Graphviz | Optional, for `make viz` |
+| Python 3 | MkDocs (`pip install -r docs/requirements.txt`) and the generator scripts in `scripts/` |
+| Xcode | iOS and watchOS device runs: `scripts/apple_device_app.py` links an example built as a static library with `scripts/apple_device_host.swift`, signs the app and drives the device with `devicectl`; see [SmolLM2 on Apple devices](../user-guide/smollm2-on-apple-devices.md) |
+| libclang | `trtx-runtime` and `make docs-api`: the `trtx-sys` crate generates bindings with autocxx, which needs libclang 21 or older; set `LIBCLANG_PATH` if it is not found or a newer libclang is the default (CI installs `libclang-21-dev` and sets `LIBCLANG_PATH=/usr/lib/llvm-21/lib`) |
 | Doxygen and cbindgen | Required for the documentation website and `make docs-capi`; install Doxygen with your package manager and cbindgen with `cargo install cbindgen --locked` |
 
 Windows: install the Visual Studio C++ build tools and run `git config --system core.longpaths true`
@@ -25,41 +25,53 @@ The default build needs no native runtime beyond the prerequisites above.
 |---|---|
 | `onnx-runtime` | The pinned ONNX Runtime; `make onnxruntime-download` installs it and the related Make targets configure `ORT_DYLIB_PATH` |
 | `coreml-runtime` | Xcode and system CoreML on macOS/iOS; see the [CoreML guide](../integration/coreml.md) for deployment requirements and the tvOS dependency caveat |
+| `coreml-export` | None beyond `protoc`: the pure-Rust `mlmodelc-export` crate writes `.mlmodelc` bundles on any host; see [Compile routes](../integration/coreml.md#compile-routes) |
 | `trtx-runtime`, `trtx-enterprise` | A compatible NVIDIA GPU and driver, CUDA 13.0, and a loadable TensorRT-RTX runtime |
 | `litert-runtime` | `flatc` on `PATH` plus the native LiteRT library provisioned by `litert-sys`; WPT runs also configure its library search path |
 | `cann-runtime` | An OHOS/Ascend HiAI environment and `libcann_shim.so` (or `CANN_SHIM_PATH`) |
 | `webnn-runtime` with `webnn-wpt-tests` | The `wasm32-unknown-unknown` target; browser tests additionally need `wasm-pack`, Node.js, Chrome/Chromium, `curl`, and `unzip` |
 
-The mock backend features and `dynamic-inputs`, `native-examples`, `pollster`, and
+The optional features `dynamic-inputs`, `native-examples`, `pollster`, and
 `zstd-cache-compression` do not add external runtime prerequisites.
 
+Defaults enable `onnx-converter` and `burn-cpu-runtime`. Each runtime includes its
+converter. For serialization alone, disable defaults and enable `<backend>-converter`.
+See the [crate feature table](https://rustnn.github.io/rustnn/api/rustnn/#cargo-features).
+
 ## Build and test
+
+The Cargo workspace contains the `rustnn` library at the root and `rustnn-cli` in `cli/`.
+Both are default members. Use `-p rustnn` for library-only commands and `-p rustnn-cli` for
+the CLI. CLI backend features forward to the library with its defaults disabled.
+The CLI is disabled on wasm32: its entry point is empty and its dependencies are omitted.
+`cargo test -p rustnn-cli` runs CLI unit tests, also run by CI on Linux and macOS.
+There is no CLI integration-test suite.
 
 Use the Makefile targets; they set feature flags and environment variables consistently.
 `make help` prints the same list.
 
 | Target | Effect |
 |---|---|
-| `build` | `cargo build`, no backend features |
+| `build` | `cargo build` with default features |
+| `check-converters` | Check each converter independently with defaults disabled |
 | `test` | `cargo fmt`, `clippy -D warnings`, `cargo test`, operator report drift check |
 | `fmt`, `fmt-check`, `lint` | rustfmt (apply / check), clippy only |
 | `clean`, `clean-all` | `cargo clean`; also the docs site and coverage output |
 | `onnxruntime-download` | Fetch the pinned ONNX Runtime into `target/onnxruntime` (GitHub release, else the checked NuGet package; `scripts/download_onnxruntime.sh`); export `ORT_DYLIB_PATH` afterwards |
 | `trtxruntime-download` | Fetch the pinned TensorRT-RTX SDK into `target/tensorrt-rtx`; `test-wpt-trtx` configures its build and runtime paths |
-| `run` | Validate `examples/sample_graph.json` with the CLI |
-| `viz` | Export the sample graph as Graphviz DOT |
-| `onnx`, `onnx-validate` | Convert the sample graph to ONNX (`GRAPH_FILE=...` selects another graph); also execute it with ONNX Runtime |
-| `coreml`, `coreml-validate` | CoreML conversion and execution (macOS) |
 | `benchmark-coreml-kv` | Self-contained attention/cache comparison; optionally set `COREML_KV_CONFIG` for an external model/reference fixture; see [Examples](../user-guide/examples.md#coreml-kv-cache-benchmark) |
 | `test-coreml-kv-benchmark` | Oracle and cache-content regressions for all storage modes, without external fixtures; run in macOS CI |
-| `build-coreml`, `test-coreml` | Build all targets; run library and ordinary integration tests. `COREML_FEATURES=coreml-runtime` also checks the build without dynamic inputs |
+| `build-coreml`, `test-coreml` | Build all targets; run library and ordinary integration tests, including execution. `COREML_FEATURES=coreml-runtime` also checks the build without dynamic inputs |
 | `test-coreml-gather` | Focused active-dimension gather regressions, including scalar indices; `TEST_FILTER` selects a test |
 | `test-coreml-dtypes` | Focused numeric boundary regressions for typed dispatch and the convenience API; CI runs with and without dynamic inputs |
+| `test-coreml-gelu` | Exact Half GELU precision, shapes and compositions, including all Half encodings |
+| `test-coreml-precision` | Native typed-boundary, Half layout, constant, fanout and bounded-dynamic regressions |
 | `test-coreml-tensor-reuse` | Retained storage ownership, type conversion and shape regressions; CI runs with and without dynamic inputs |
-| `litert`, `cann` | LiteRT and CANN conversion of the sample graph |
 | `validate-cann-env`, `cann-build`, `cann-device-test` | OpenHarmony toolchain check, cross build, device test through `hdc`; see [CANN](../integration/cann.md) |
-| `validate-all-env` | Build, unit tests, ONNX and CoreML validation in one run |
+| `validate-all-env` | Build and unit tests in one run |
 | `fetch-wpt` | Download the pinned WPT corpus into the cache (`WPT_DIR` overrides) |
+| `fetch-webnn-spec` | Refresh the live WebNN Bikeshed source in `target/webnn-index.bs` (requires `curl`) |
+| `generate-operation-data-types`, `check-operation-data-types` | Generate `src/generated/operation_data_types.rs` from the cached spec; check for drift. Requires Python 3 and rustfmt; downloads the spec if missing |
 | `test-wpt` | WPT conformance on ONNX Runtime CPU |
 | `test-wpt-tolerance`, `test-wpt-tolerance-parity` | Backend-independent comparison regressions and direct upstream JavaScript-helper parity; the latter requires Node.js and a fetched WPT corpus and also runs after successful full ONNX/CoreML WPT targets |
 | `test-wpt-op OP=relu` | One operation; `WPT_BACKEND=onnx|trtx|litert|coreml` selects the backend |
@@ -86,6 +98,12 @@ cargo test --lib --features cann-runtime-mock
 ```
 
 ## Workflow for a change
+
+For specification data type metadata, run `make fetch-webnn-spec` followed by
+`make generate-operation-data-types`, review the generated diff, and run
+`python3 -m unittest scripts/test_generate_operation_data_types.py`.
+See the [specification reference](https://github.com/rustnn/rustnn/blob/main/docs/reference/README.md)
+for the extraction scope.
 
 1. Branch from `main`.
 2. Make the change with its tests. Unit tests live in `#[cfg(test)]` modules at the end of each
@@ -123,7 +141,7 @@ Then:
 5. `src/webnn_json.rs`: import and export mapping for the text and JSON formats.
 6. Converters: `src/converters/onnx.rs`, `coreml_mlprogram.rs`, `trtx.rs`, `litert.rs`, `cann.rs`.
    A backend that cannot support the operation must reject it explicitly (LiteRT:
-   `unsupported_ops`; CANN: `is_supported_op`).
+   `unsupported_ops`; CANN: `webnn_op_to_hiai` or a dedicated lowering block).
 7. WPT: `make test-wpt-op OP=<name>` on every backend you can run, then `make wpt-sync-<backend>`.
 8. `make docs-backend-ops`, and document the builder method and its option fields in source.
 
@@ -149,7 +167,7 @@ Then:
 | Workflow | Trigger | Content |
 |---|---|---|
 | `ci.yml` | push, pull request | Cargo.lock consistency, `cargo fmt --check`, `cargo check` per feature (including wasm32, and CoreML on macOS), `cargo test --lib` on Linux and macOS plus the CANN mock, rustdoc with `-D warnings`, operator report drift check and generator tests, MkDocs strict build |
-| `wpt-conformance.yml` | push, pull request | WPT suites for ONNX Runtime (Linux), LiteRT (Linux, non-blocking) and CoreML (macOS) |
+| `wpt-conformance.yml` | push, pull request | WPT suites for ONNX Runtime and Burn CPU (Linux), LiteRT (Linux, non-blocking) and CoreML (macOS) |
 | `wpt-conformance-nightly.yml` | schedule | Full WPT run with JSON and HTML reports; publishes the dashboard together with the docs site |
 | `wpt-sync.yml` | weekly, manual | Regenerates snapshots and expected failures against the pinned WPT revision and opens a pull request |
 | `rustnnpt-gate.yml` | pull request | Runs the external rustnnpt conformance runner against the PR's rustnn and enforces a minimum pass rate |
@@ -182,3 +200,11 @@ from the extracted package as well when changing shared documentation.
   warnings. A new module gets a `//!` header saying what the module owns. Enum variants that
   are only operand indices (`Operation`) and error fields described by their message carry an
   explicit `#[allow(missing_docs)]`.
+
+### Burn CPU development
+
+Use `cargo check --features burn-cpu-runtime --all-targets` and
+`cargo test --features burn-cpu-runtime --lib --test test_burn_precision` for the CPU
+interpreter and its public-executor datatype regressions. No native runtime
+installation is needed. Run `make test-wpt-burn-cpu` and regenerate its expected failures
+with `make wpt-sync-burn-cpu`. See [Burn CPU](../integration/burn-cpu.md).

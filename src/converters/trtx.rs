@@ -34,7 +34,7 @@ use crate::graph::{
 };
 use crate::operator_enums::{
     MLConv2dFilterOperandLayout as ConvLayout,
-    MLConvTranspose2dFilterOperandLayout as TransposeLayout,
+    MLConvTranspose2dFilterOperandLayout as TransposeLayout, MLPaddingMode,
 };
 use crate::operator_options::{MLDimension, MLPool2dOptions};
 use crate::operators::Operation;
@@ -47,6 +47,10 @@ use trtx::{
     PaddingMode, PoolingType, ReduceOperation, ResizeCoordinateTransformation, ResizeMode,
     ResizeRoundMode, ScatterMode, TopKOperation, UnaryOperation,
 };
+
+// Shared by engine conversion and runtime execution.
+pub(crate) static LOGGER: std::sync::LazyLock<trtx::Logger> =
+    std::sync::LazyLock::new(|| trtx::Logger::log_crate().unwrap());
 
 /// TensorRT native converter
 pub struct TrtxConverter;
@@ -125,6 +129,14 @@ impl TrtxConverter {
         match dtype {
             DataType::Float32 => Ok(TrtDataType::kFLOAT),
             DataType::Float16 => Ok(TrtDataType::kHALF),
+            DataType::Bfloat16 => Err(GraphError::UnsupportedDataType {
+                data_type: dtype,
+                backend: crate::mlcontext::Backend::Trtx,
+            }),
+            DataType::Float8e4m3 => Err(GraphError::UnsupportedDataType {
+                data_type: dtype,
+                backend: crate::mlcontext::Backend::Trtx,
+            }),
             DataType::Int8 => Ok(TrtDataType::kINT8),
             DataType::Int32 => Ok(TrtDataType::kINT32),
             DataType::Uint8 => Ok(TrtDataType::kUINT8),
@@ -721,11 +733,13 @@ impl TrtxConverter {
             })
     }
 
-    /// Graph constant operand ids used as gather/gatherND/gatherElements indices.
+    /// Graph constant operand ids that TensorRT bakes into the engine.
     ///
-    /// These are baked (clamped) at compile time in the TRT network and must not be marked
+    /// These are transformed or folded at compile time in the TRT network and must not be marked
     /// refittable or refitted at engine load.
-    pub fn gather_baked_constant_operand_ids(graph: &GraphInfo) -> HashSet<u32> {
+    pub(crate) fn gather_baked_constant_operand_ids(
+        graph: &GraphInfo,
+    ) -> Result<HashSet<u32>, GraphError> {
         let mut ids = HashSet::new();
         let graph_has_qdq = graph.operations.iter().any(|op| {
             matches!(
@@ -733,42 +747,33 @@ impl TrtxConverter {
                 Operation::QuantizeLinear { .. } | Operation::DequantizeLinear { .. }
             )
         });
-        if graph_has_qdq {
-            for (id, operand) in graph.operands.iter().enumerate() {
-                if operand.kind == OperandKind::Constant {
+
+        for (id, operand) in graph.operands.iter().enumerate() {
+            if operand.kind == OperandKind::Constant {
+                let needs_baking =
+                // all constants currently non-refittable if graph has any Q/DQ ops
+                    graph_has_qdq
+                // TensorRT folds `Cast(constant)` into a new constant, so a constant whose
+                // consumers are all casts loses its refit prototype ("The weights cannot be
+                // refitted"); e.g. a scalar fp16 epsilon cast to float32 in every layer norm.
+                 || (Self::integer_constant_only_casts_to_int32(graph, id as u32)
+                    || Self::constant_only_feeds_casts(graph, id as u32))
+                 // DataType::Int64 | DataType::Uint64 are not refittable
+                 || matches!(
+                    operand.descriptor.data_type,
+                    DataType::Int64 | DataType::Uint64 | DataType::Int8 | DataType::Uint8 | DataType::Int4 | DataType::Uint4)
+                 // TensorRT loves to constant fold small int32/uint32 constants
+                 // A change in behavior seems to be triggered for more the 64 elements. There is
+                 // the suspicion that DataType::Int64 | DataType::Uint64 behave the same way
+                 // https://docs.nvidia.com/deeplearning/tensorrt/latest/inference-library/dynamic-shapes-advanced.html#execution-tensors-vs-shape-tensors
+                 || (matches!(
+                    operand.descriptor.data_type,
+                    DataType::Int32 | DataType::Uint32)
+                    && operand.descriptor.element_count().ok_or_else(|| GraphError::DynamicConstant{operand_id: id as u32, operand: operand.clone()})? <= 64);
+
+                if needs_baking {
                     ids.insert(id as u32);
                 }
-            }
-        }
-        for (id, operand) in graph.operands.iter().enumerate() {
-            if operand.kind == OperandKind::Constant
-                && matches!(
-                    operand.descriptor.data_type,
-                    DataType::Int8 | DataType::Uint8 | DataType::Int4 | DataType::Uint4
-                )
-            {
-                ids.insert(id as u32);
-            }
-        }
-        for (id, operand) in graph.operands.iter().enumerate() {
-            if operand.kind == OperandKind::Constant
-                && matches!(
-                    operand.descriptor.data_type,
-                    DataType::Int64 | DataType::Uint64
-                )
-            {
-                ids.insert(id as u32);
-            }
-        }
-        // TensorRT folds `Cast(constant)` into a new constant, so a constant whose
-        // consumers are all casts loses its refit prototype ("The weights cannot be
-        // refitted"); e.g. a scalar fp16 epsilon cast to float32 in every layer norm.
-        for (id, operand) in graph.operands.iter().enumerate() {
-            if operand.kind == OperandKind::Constant
-                && (Self::integer_constant_only_casts_to_int32(graph, id as u32)
-                    || Self::constant_only_feeds_casts(graph, id as u32))
-            {
-                ids.insert(id as u32);
             }
         }
         for op in &graph.operations {
@@ -861,7 +866,7 @@ impl TrtxConverter {
                 }
             }
         }
-        ids
+        Ok(ids)
     }
 
     /// Build TensorRT network from WebNN graph.
@@ -870,7 +875,7 @@ impl TrtxConverter {
         network: &mut trtx::NetworkDefinition<'a>,
     ) -> Result<(), GraphError> {
         let mut tensor_map: HashMap<u32, trtx::Tensor<'a>> = HashMap::new();
-        let mut non_refittable_constants = Self::gather_baked_constant_operand_ids(graph);
+        let mut non_refittable_constants = Self::gather_baked_constant_operand_ids(graph)?;
         let io_binding_names = Self::engine_io_binding_names(graph);
 
         // Step 1: Add inputs
@@ -1015,7 +1020,7 @@ impl TrtxConverter {
                     let i32_bytes: Vec<u8> = match operand.descriptor.data_type {
                         DataType::Int4 => unpack_int4(data, element_count)
                             .into_iter()
-                            .flat_map(|v| (v as i32).to_le_bytes())
+                            .flat_map(|v| v.to_le_bytes())
                             .collect(),
                         DataType::Uint4 => unpack_uint4(data, element_count)
                             .into_iter()
@@ -1269,12 +1274,6 @@ impl TrtxConverter {
             "maxPool2d" => {
                 Self::add_pooling_op(graph, network, tensor_map, operation, PoolingType::kMAX)?
             }
-            "globalAveragePool" => {
-                Self::add_global_pooling_op(network, tensor_map, operation, PoolingType::kAVERAGE)?
-            }
-            "globalMaxPool" => {
-                Self::add_global_pooling_op(network, tensor_map, operation, PoolingType::kMAX)?
-            }
 
             // Normalization operations
             "batchNormalization" => {
@@ -1309,7 +1308,7 @@ impl TrtxConverter {
             )?,
             "reduceL1" => Self::add_reduce_l1_op(network, tensor_map, operation)?,
             "reduceL2" => Self::add_reduce_l2_op(graph, network, tensor_map, operation)?,
-            "reduceLogSum" => Self::add_reduce_log_sum_op(network, tensor_map, operation)?,
+            "reduceLogSum" => Self::add_reduce_log_sum_op(graph, network, tensor_map, operation)?,
             "reduceLogSumExp" => Self::add_reduce_log_sum_exp_op(network, tensor_map, operation)?,
             "reduceSumSquare" => Self::add_reduce_sum_square_op(network, tensor_map, operation)?,
 
@@ -5395,130 +5394,6 @@ impl TrtxConverter {
         Ok(())
     }
 
-    /// Add global pooling operation
-    fn add_global_pooling_op<'a>(
-        network: &mut trtx::NetworkDefinition<'a>,
-        tensor_map: &mut HashMap<u32, trtx::Tensor<'a>>,
-        operation: &Operation,
-        pool_type: PoolingType,
-    ) -> Result<(), GraphError> {
-        let (input_id, opts_ref) = match operation {
-            Operation::GlobalAveragePool { input, options, .. } => (*input, options.as_ref()),
-            Operation::GlobalMaxPool { input, options, .. } => (*input, options.as_ref()),
-            _ => {
-                return Err(GraphError::ConversionFailed {
-                    format: "trtx".to_string(),
-                    reason: "add_global_pooling_op: expected globalAveragePool or globalMaxPool"
-                        .to_string(),
-                });
-            }
-        };
-
-        let default_pool = MLPool2dOptions::default();
-        let opts = opts_ref.unwrap_or(&default_pool);
-        let layout = match opts.layout.as_str() {
-            "" => "nchw",
-            s => s,
-        };
-
-        let input = tensor_map
-            .get(&input_id)
-            .ok_or_else(|| GraphError::ConversionFailed {
-                format: "trtx".to_string(),
-                reason: format!("Input operand {} not found", input_id),
-            })?;
-
-        let nhwc_to_nchw: Option<trtx::Tensor<'a>> = if layout == "nhwc" {
-            let mut shuffle =
-                network
-                    .add_shuffle(input)
-                    .map_err(|e| GraphError::ConversionFailed {
-                        format: "trtx".to_string(),
-                        reason: format!("globalPool NHWC->NCHW shuffle: {e}"),
-                    })?;
-            shuffle
-                .set_first_transpose(network, &[0, 3, 1, 2])
-                .map_err(|e| GraphError::ConversionFailed {
-                    format: "trtx".to_string(),
-                    reason: format!("globalPool set_first_transpose NHWC: {e}"),
-                })?;
-            Some(
-                shuffle
-                    .output(&*network, 0)
-                    .map_err(|e| GraphError::ConversionFailed {
-                        format: "trtx".to_string(),
-                        reason: format!("globalPool NHWC shuffle output: {e}"),
-                    })?,
-            )
-        } else {
-            None
-        };
-        let pool_in = nhwc_to_nchw.as_ref().unwrap_or(input);
-
-        let input_dims =
-            pool_in
-                .dimensions(&*network)
-                .map_err(|e| GraphError::ConversionFailed {
-                    format: "trtx".to_string(),
-                    reason: format!("Failed to get input dimensions: {}", e),
-                })?;
-
-        if input_dims.len() < 4 {
-            return Err(GraphError::ConversionFailed {
-                format: "trtx".to_string(),
-                reason: format!(
-                    "Global pooling requires 4D input, got {}D",
-                    input_dims.len()
-                ),
-            });
-        }
-
-        let window: [i64; 2] = [input_dims[2], input_dims[3]];
-
-        let layer = network
-            .add_pooling(pool_in, pool_type, &window)
-            .map_err(|e| GraphError::ConversionFailed {
-                format: "trtx".to_string(),
-                reason: format!("Failed to add global pooling: {}", e),
-            })?;
-
-        let pooled_nchw = layer
-            .output(&*network, 0)
-            .map_err(|e| GraphError::ConversionFailed {
-                format: "trtx".to_string(),
-                reason: format!("Failed to get layer output: {}", e),
-            })?;
-
-        let output = if layout == "nhwc" {
-            let mut shuffle =
-                network
-                    .add_shuffle(&pooled_nchw)
-                    .map_err(|e| GraphError::ConversionFailed {
-                        format: "trtx".to_string(),
-                        reason: format!("globalPool NCHW->NHWC shuffle: {e}"),
-                    })?;
-            shuffle
-                .set_first_transpose(network, &[0, 2, 3, 1])
-                .map_err(|e| GraphError::ConversionFailed {
-                    format: "trtx".to_string(),
-                    reason: format!("globalPool set_first_transpose NCHW: {e}"),
-                })?;
-            shuffle
-                .output(&*network, 0)
-                .map_err(|e| GraphError::ConversionFailed {
-                    format: "trtx".to_string(),
-                    reason: format!("globalPool NCHW shuffle output: {e}"),
-                })?
-        } else {
-            pooled_nchw
-        };
-
-        let output_ids = operation.output_operands_slice();
-        let output_id = output_ids[0];
-        tensor_map.insert(output_id, output);
-        Ok(())
-    }
-
     /// Add matrix multiply operation.
     /// TensorRT IMatrixMultiplyLayer requires both inputs to have the same number of dimensions;
     /// if ranks differ, unsqueeze the lower-rank input by prepending 1s.
@@ -6212,12 +6087,12 @@ impl TrtxConverter {
 
         let scale_broadcast_shape: Vec<i64> = if layout == "nchw" && !input_dims.is_empty() {
             let mut s = vec![1i64; input_dims.len()];
-            s[1] = input_dims[1] as i64;
+            s[1] = input_dims[1];
             s
         } else if !input_dims.is_empty() {
             let mut s = vec![1i64; input_dims.len()];
             let last = input_dims.len() - 1;
-            s[last] = input_dims[last] as i64;
+            s[last] = input_dims[last];
             s
         } else {
             vec![1]
@@ -6977,7 +6852,9 @@ impl TrtxConverter {
     }
 
     /// Add reduceLogSum operation: log(sum(x)). Axes optional; empty axes -> output = log(x).
+    /// Keep float16 sums and logarithms in float32 so the intermediate sum cannot overflow.
     fn add_reduce_log_sum_op<'a>(
+        graph: &GraphInfo,
         network: &mut trtx::NetworkDefinition<'a>,
         tensor_map: &mut HashMap<u32, trtx::Tensor<'a>>,
         operation: &Operation,
@@ -7022,18 +6899,23 @@ impl TrtxConverter {
             return Ok(());
         }
 
-        let mut axes_mask: u32 = 0;
-        for &axis in &axes {
-            axes_mask |= 1 << axis;
-        }
-
         let keep_dims = opts.map(|o| o.keep_dimensions).unwrap_or(false);
+
+        let input_dtype = graph
+            .operand(operation.input_operands()[0])
+            .map(|o| o.descriptor.data_type)
+            .unwrap_or(DataType::Float32);
+        let sum_input = if input_dtype == DataType::Float16 {
+            Self::cast_to_float32(network, input)?
+        } else {
+            *input
+        };
 
         let sum_layer = network
             .add_reduce(
-                input,
+                &sum_input,
                 ReduceOperation::kSUM,
-                Axes::from_bits(axes_mask),
+                Axes::from_slice(&axes),
                 keep_dims,
             )
             .map_err(|e| GraphError::ConversionFailed {
@@ -7063,6 +6945,12 @@ impl TrtxConverter {
                 format: "trtx".to_string(),
                 reason: format!("Failed to get layer output: {}", e),
             })?;
+
+        let output = if input_dtype == DataType::Float16 {
+            Self::cast_to_float16(network, &output)?
+        } else {
+            output
+        };
 
         let output_ids = operation.output_operands_slice();
         let output_id = output_ids[0];
@@ -7394,7 +7282,7 @@ impl TrtxConverter {
             .zip(strides.iter())
             .map(|(sz, st): (&i32, &i32)| {
                 if *st == 0 {
-                    0_i32 // avoid div-by-zero; validator should reject elsewhere
+                    0_i32 // avoid div-by-zero; the builder rejects zero strides
                 } else if *st == 1 {
                     *sz
                 } else {
@@ -10821,23 +10709,9 @@ impl TrtxConverter {
 
         let original_ndims = input_dims.len();
 
-        let pad_mode_norm = pad_opts.mode.to_lowercase();
-        let is_constant_pad_mode = pad_mode_norm.is_empty() || pad_mode_norm == "constant";
-        let is_edge_pad_mode = pad_mode_norm == "edge";
-        let is_reflect_pad_mode = pad_mode_norm == "reflection" || pad_mode_norm == "reflect";
-        if !pad_mode_norm.is_empty()
-            && !is_constant_pad_mode
-            && !is_edge_pad_mode
-            && !is_reflect_pad_mode
-        {
-            return Err(GraphError::ConversionFailed {
-                format: "trtx".to_string(),
-                reason: format!(
-                    "Pad: TensorRT pad supports constant, edge, and reflection mode (got {:?})",
-                    pad_opts.mode
-                ),
-            });
-        }
+        let is_constant_pad_mode = pad_opts.mode == MLPaddingMode::Constant;
+        let is_edge_pad_mode = pad_opts.mode == MLPaddingMode::Edge;
+        let is_reflect_pad_mode = pad_opts.mode == MLPaddingMode::Reflection;
         let fill_f32 = pad_opts
             .value
             .as_ref()
@@ -11533,10 +11407,6 @@ impl TrtxConverter {
             .map(|o| o.input_layout.as_str())
             .filter(|s| !s.is_empty())
             .unwrap_or("nchw");
-        let input_dtype = graph
-            .operand(input_id)
-            .map(|o| o.descriptor.data_type)
-            .unwrap_or(DataType::Float32);
         let input = tensor_map
             .get(&input_id)
             .ok_or_else(|| GraphError::ConversionFailed {
@@ -11570,28 +11440,7 @@ impl TrtxConverter {
         } else {
             None
         };
-        let pre_conv_input = nhwc_shuffle_output.as_ref().unwrap_or(input);
-
-        // TensorRT conv kernel is always Float; cast Half input to Float so types match.
-        let half_cast_output: Option<trtx::Tensor<'a>> = if input_dtype == DataType::Float16 {
-            let cast_layer = network
-                .add_cast(pre_conv_input, TrtDataType::kFLOAT)
-                .map_err(|e| GraphError::ConversionFailed {
-                    format: "trtx".to_string(),
-                    reason: format!("Conv2d Half->Float cast: {}", e),
-                })?;
-            Some(
-                cast_layer
-                    .output(&*network, 0)
-                    .map_err(|e| GraphError::ConversionFailed {
-                        format: "trtx".to_string(),
-                        reason: format!("Conv2d cast output: {}", e),
-                    })?,
-            )
-        } else {
-            None
-        };
-        let conv_input_source = half_cast_output.as_ref().unwrap_or(pre_conv_input);
+        let conv_input_source = nhwc_shuffle_output.as_ref().unwrap_or(input);
 
         // Stride, padding, dilation, groups from typed options
         let strides: [i32; 2] = conv_opts
@@ -11670,56 +11519,10 @@ impl TrtxConverter {
                     format: "trtx".to_string(),
                     reason: format!("Filter operand {} tensor not found", filter_id),
                 })?;
-        // Constants are already TensorRT constant tensors. Cast/shuffle them through TensorRT layers
-        // so graph constant bytes are never rewritten on the CPU for convolution weights.
-        let filter_tensor_for_conv: Option<trtx::Tensor<'a>> =
-            if filter_operand.descriptor.data_type == DataType::Float16 {
-                let cast_layer = network
-                    .add_cast(filter_tensor, TrtDataType::kFLOAT)
-                    .map_err(|e| GraphError::ConversionFailed {
-                        format: "trtx".to_string(),
-                        reason: format!("Conv2d filter Half->Float cast: {}", e),
-                    })?;
-                Some(
-                    cast_layer
-                        .output(&*network, 0)
-                        .map_err(|e| GraphError::ConversionFailed {
-                            format: "trtx".to_string(),
-                            reason: format!("Conv2d filter cast output: {}", e),
-                        })?,
-                )
-            } else {
-                None
-            };
-        let filter_tensor_to_use = filter_tensor_for_conv.as_ref().unwrap_or(filter_tensor);
-
-        let bias_tensor_raw = bias_id.and_then(|id| tensor_map.get(&id));
-        let bias_tensor_for_conv: Option<trtx::Tensor<'a>> =
-            if let (Some(bt), Some(bid)) = (bias_tensor_raw, bias_id) {
-                let bias_dtype = graph
-                    .operand(bid)
-                    .map(|o| o.descriptor.data_type)
-                    .unwrap_or(DataType::Float32);
-                if bias_dtype == DataType::Float16 {
-                    let cast_layer = network.add_cast(bt, TrtDataType::kFLOAT).map_err(|e| {
-                        GraphError::ConversionFailed {
-                            format: "trtx".to_string(),
-                            reason: format!("Conv2d bias Half->Float cast: {}", e),
-                        }
-                    })?;
-                    Some(cast_layer.output(&*network, 0).map_err(|e| {
-                        GraphError::ConversionFailed {
-                            format: "trtx".to_string(),
-                            reason: format!("Conv2d bias cast output: {}", e),
-                        }
-                    })?)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-        let bias_tensor_to_use = bias_tensor_for_conv.as_ref().or(bias_tensor_raw);
+        // Constants are already TensorRT tensors. Preserve their dtype and shuffle layouts
+        // without rewriting graph constant bytes on the CPU.
+        let filter_tensor_to_use = filter_tensor;
+        let bias_tensor_to_use = bias_id.and_then(|id| tensor_map.get(&id));
 
         let filter_layout_shuffle_out: Option<trtx::Tensor<'a>> =
             if filter_layout != ConvLayout::Oihw {
@@ -11783,31 +11586,13 @@ impl TrtxConverter {
 
         layer.set_num_groups(network, groups as i64);
 
-        // Extract output tensor from layer (NCHW, Float)
+        // Extract output tensor from layer (NCHW, with the input dtype).
         let conv_output = layer
             .output(&*network, 0)
             .map_err(|e| GraphError::ConversionFailed {
                 format: "trtx".to_string(),
                 reason: format!("Failed to get convolution output: {}", e),
             })?;
-
-        // If input was Half, cast conv output back to Half to match graph output type.
-        let conv_output = if input_dtype == DataType::Float16 {
-            let cast_layer = network
-                .add_cast(&conv_output, TrtDataType::kHALF)
-                .map_err(|e| GraphError::ConversionFailed {
-                    format: "trtx".to_string(),
-                    reason: format!("Conv2d Float->Half cast: {}", e),
-                })?;
-            cast_layer
-                .output(&*network, 0)
-                .map_err(|e| GraphError::ConversionFailed {
-                    format: "trtx".to_string(),
-                    reason: format!("Conv2d cast output: {}", e),
-                })?
-        } else {
-            conv_output
-        };
 
         // If input was NHWC, transpose output back to NHWC.
         let output = if input_layout == "nhwc" {
@@ -11930,10 +11715,6 @@ impl TrtxConverter {
             .map(|o| o.input_layout.as_str())
             .filter(|s| !s.is_empty())
             .unwrap_or("nchw");
-        let input_dtype = graph
-            .operand(input_id)
-            .map(|o| o.descriptor.data_type)
-            .unwrap_or(DataType::Float32);
         let input = tensor_map
             .get(&input_id)
             .ok_or_else(|| GraphError::ConversionFailed {
@@ -11966,27 +11747,7 @@ impl TrtxConverter {
         } else {
             None
         };
-        let pre_deconv_input = nhwc_shuffle_output.as_ref().unwrap_or(input);
-
-        let half_cast_output: Option<trtx::Tensor<'a>> = if input_dtype == DataType::Float16 {
-            let cast_layer = network
-                .add_cast(pre_deconv_input, TrtDataType::kFLOAT)
-                .map_err(|e| GraphError::ConversionFailed {
-                    format: "trtx".to_string(),
-                    reason: format!("convTranspose2d Half->Float cast: {}", e),
-                })?;
-            Some(
-                cast_layer
-                    .output(&*network, 0)
-                    .map_err(|e| GraphError::ConversionFailed {
-                        format: "trtx".to_string(),
-                        reason: format!("convTranspose2d cast output: {}", e),
-                    })?,
-            )
-        } else {
-            None
-        };
-        let deconv_input_source = half_cast_output.as_ref().unwrap_or(pre_deconv_input);
+        let deconv_input_source = nhwc_shuffle_output.as_ref().unwrap_or(input);
 
         let strides: [i32; 2] = deconv_opts
             .and_then(|o| {
@@ -12042,54 +11803,8 @@ impl TrtxConverter {
                     format: "trtx".to_string(),
                     reason: format!("Filter operand {} tensor not found", filter_id),
                 })?;
-        let filter_tensor_for_conv: Option<trtx::Tensor<'a>> =
-            if filter_operand.descriptor.data_type == DataType::Float16 {
-                let cast_layer = network
-                    .add_cast(filter_tensor, TrtDataType::kFLOAT)
-                    .map_err(|e| GraphError::ConversionFailed {
-                        format: "trtx".to_string(),
-                        reason: format!("convTranspose2d filter Half->Float cast: {}", e),
-                    })?;
-                Some(
-                    cast_layer
-                        .output(&*network, 0)
-                        .map_err(|e| GraphError::ConversionFailed {
-                            format: "trtx".to_string(),
-                            reason: format!("convTranspose2d filter cast output: {}", e),
-                        })?,
-                )
-            } else {
-                None
-            };
-        let filter_tensor_to_use = filter_tensor_for_conv.as_ref().unwrap_or(filter_tensor);
-
-        let bias_tensor_raw = bias_id.and_then(|id| tensor_map.get(&id));
-        let bias_tensor_for_conv: Option<trtx::Tensor<'a>> =
-            if let (Some(bt), Some(bid)) = (bias_tensor_raw, bias_id) {
-                let bias_dtype = graph
-                    .operand(bid)
-                    .map(|o| o.descriptor.data_type)
-                    .unwrap_or(DataType::Float32);
-                if bias_dtype == DataType::Float16 {
-                    let cast_layer = network.add_cast(bt, TrtDataType::kFLOAT).map_err(|e| {
-                        GraphError::ConversionFailed {
-                            format: "trtx".to_string(),
-                            reason: format!("convTranspose2d bias Half->Float cast: {}", e),
-                        }
-                    })?;
-                    Some(cast_layer.output(&*network, 0).map_err(|e| {
-                        GraphError::ConversionFailed {
-                            format: "trtx".to_string(),
-                            reason: format!("convTranspose2d bias cast output: {}", e),
-                        }
-                    })?)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-        let bias_tensor_to_use = bias_tensor_for_conv.as_ref().or(bias_tensor_raw);
+        let filter_tensor_to_use = filter_tensor;
+        let bias_tensor_to_use = bias_id.and_then(|id| tensor_map.get(&id));
 
         let filter_layout_shuffle_out: Option<trtx::Tensor<'a>> =
             if filter_layout != TransposeLayout::Iohw {
@@ -12362,22 +12077,7 @@ impl TrtxConverter {
             None => deconv_output,
         };
 
-        let conv_output = if input_dtype == DataType::Float16 {
-            let cast_layer = network
-                .add_cast(&spatial_adjusted, TrtDataType::kHALF)
-                .map_err(|e| GraphError::ConversionFailed {
-                    format: "trtx".to_string(),
-                    reason: format!("convTranspose2d Float->Half cast: {}", e),
-                })?;
-            cast_layer
-                .output(&*network, 0)
-                .map_err(|e| GraphError::ConversionFailed {
-                    format: "trtx".to_string(),
-                    reason: format!("convTranspose2d cast output: {}", e),
-                })?
-        } else {
-            spatial_adjusted
-        };
+        let conv_output = spatial_adjusted;
 
         let output = if input_layout == "nhwc" {
             let mut shuffle =
@@ -13981,10 +13681,10 @@ impl TrtxConverter {
             };
             vec![
                 (input_shape[axes[0]].max(1) as f64 * f64::from(s0))
-                    .round()
+                    .floor()
                     .max(1.0) as i64,
                 (input_shape[axes[1]].max(1) as f64 * f64::from(s1))
-                    .round()
+                    .floor()
                     .max(1.0) as i64,
             ]
         };
@@ -14922,7 +14622,7 @@ impl GraphConverter for TrtxConverter {
         }
 
         // Create TensorRT logger, builder, and network
-        let logger = &crate::backends::trtx::LOGGER;
+        let logger = &LOGGER;
 
         let mut builder = trtx::Builder::new(logger).map_err(|e| GraphError::ConversionFailed {
             format: "trtx".to_string(),
@@ -15072,7 +14772,6 @@ mod tests {
             output_operands: vec![2],
             operations: vec![],
             constant_operand_ids_to_handles: Default::default(),
-            id_to_constant_tensor_operand_map: Default::default(),
             quantized: false,
         };
         let m = TrtxConverter::engine_io_binding_names(&graph);
@@ -15116,7 +14815,6 @@ mod tests {
                 outputs: vec![3],
             }],
             constant_operand_ids_to_handles: Default::default(),
-            id_to_constant_tensor_operand_map: Default::default(),
             quantized: false,
         };
         let unused = TrtxConverter::unused_constant_operand_ids(&graph);
@@ -15151,7 +14849,6 @@ mod tests {
             output_operands: vec![],
             operations: vec![],
             constant_operand_ids_to_handles: Default::default(),
-            id_to_constant_tensor_operand_map: Default::default(),
             quantized: false,
         };
         let m = TrtxConverter::engine_io_binding_names(&graph);

@@ -65,7 +65,16 @@ The bindings can be used on Linux or *BSD utilizing the
 // Preserve the upstream 0.2.7 dependency's legacy diagnostics when vendored.
 // Registry dependencies are lint-capped by Cargo; path packages are not.
 // Keep RustNN's own strict lint policy unchanged.
-#![allow(missing_docs, missing_abi, deprecated, unexpected_cfgs)]
+// As a path dependency inside the workspace it is also a workspace member, so
+// `cargo clippy --workspace --all-targets` lints and builds its tests too.
+#![allow(
+    missing_docs,
+    missing_abi,
+    deprecated,
+    unexpected_cfgs,
+    improper_ctypes_definitions,
+    clippy::all
+)]
 
 extern crate malloc_buf;
 #[cfg(feature = "exception")]

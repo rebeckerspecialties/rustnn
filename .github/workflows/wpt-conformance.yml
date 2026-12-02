@@ -18,6 +18,10 @@ jobs:
             label: ONNX
             continue_on_error: false
             os: ubuntu-latest
+          - id: burn-cpu
+            label: Burn CPU
+            continue_on_error: false
+            os: ubuntu-latest
           - id: litert
             label: LiteRT
             continue_on_error: true
@@ -84,16 +88,36 @@ jobs:
       - name: Fetch WPT corpus
         run: node scripts/fetch_wpt.mjs
 
+      # Outage switch: while .github/onnxruntime-unavailable exists the ONNX Runtime library
+      # cannot be downloaded, so the ONNX job skips its run instead of failing every pull
+      # request. onnxruntime-availability.yml opens the pull request that removes the file.
+      - name: Report skipped ONNX conformance run
+        if: matrix.backend.id == 'onnx' && hashFiles('.github/onnxruntime-unavailable') != ''
+        run: echo "::warning title=ONNX conformance skipped::.github/onnxruntime-unavailable is present, so the ONNX Runtime WPT run did not execute."
+
       - name: Install ONNX Runtime
-        if: matrix.backend.id == 'onnx'
-        # Cached separately from target/ and checked before use; see the action.
+        if: matrix.backend.id == 'onnx' && hashFiles('.github/onnxruntime-unavailable') == ''
+      # Cached separately from target/ and checked before use; see the action.
         uses: ./.github/actions/onnxruntime
 
       - name: Run WPT conformance tests
+        if: matrix.backend.id != 'burn-cpu' && (matrix.backend.id != 'onnx' || hashFiles('.github/onnxruntime-unavailable') == '')
         env:
           RUSTNN_GIT_SHA: ${{ github.sha }}
           RUSTNN_GIT_URL: ${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }}
         run: make test-wpt-report WPT_BACKEND=${{ matrix.backend.id }}
+
+      - name: Run Burn CPU WPT conformance tests
+        if: matrix.backend.id == 'burn-cpu'
+        env:
+          WPT_BACKEND: burn-cpu
+          WPT_STRICT_REVISION: '1'
+          WPT_REPORT_JSON: reports/wpt-conformance.json
+          RUSTNN_GIT_SHA: ${{ github.sha }}
+          RUSTNN_GIT_URL: ${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }}
+        run: |
+          mkdir -p reports
+          cargo test --locked --release --features burn-cpu-runtime --test run_wpt_conformance -- --test-threads 1
 
       - name: Upload WPT conformance report
         if: always()

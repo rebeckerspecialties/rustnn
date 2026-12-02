@@ -1,3 +1,8 @@
+[workspace]
+members = [".", "cli"]
+default-members = [".", "cli"]
+resolver = "3"
+
 [package]
 name = "rustnn"
 version = "0.6.0"
@@ -16,7 +21,6 @@ exclude = [
     "site/*",
     "/docs/archive/**",
     "/docs/logo/**",
-    "/docs/reference/webnn-index.bs",
     "tests/*",
     "examples/*",
     ".github/*",
@@ -26,7 +30,7 @@ exclude = [
 
 # docs.rs builds with the backends that compile on Linux so their APIs appear in the docs.
 [package.metadata.docs.rs]
-features = ["onnx-runtime", "trtx-runtime", "cann-runtime", "dynamic-inputs"]
+features = ["onnx-runtime", "trtx-runtime", "cann-runtime", "burn-cpu-runtime", "dynamic-inputs"]
 
 # The `objc` 0.2 `msg_send!`/`sel_impl!` macros expand to `cfg(feature = "cargo-clippy")`,
 # which rustc flags as an unexpected cfg. A file-level `#![allow(unexpected_cfgs)]` does not
@@ -39,21 +43,33 @@ unexpected_cfgs = { level = "warn", check-cfg = [
 ] }
 
 [features]
-default = []
-capi = ["dep:pretty_env_logger"]
+default = ["onnx-converter", "burn-cpu-runtime"]
+capi = ["dep:tracing-subscriber"]
 dynamic-inputs = []
-coreml-runtime = ["objc", "block"]
-# Emit the compiled bundle locally in Rust, including on watchOS.
-coreml-export = ["dep:mlmodelc-export"]
-onnx-runtime = ["ort", "ndarray"]
-trtx-runtime = ["trtx", "cudarc", "zstd-cache-compression"]
-trtx-runtime-mock = ["trtx/mock", "cudarc"]
+
+burn-cpu-converter = ["dep:postcard"]
+cann-converter = ["dep:hiai-rs"]
+onnx-converter = ["dep:webnn-onnx-utils"]
+litert-converter = ["dep:flatbuffers"]
+coreml-converter = []
+trtx-converter = ["dep:trtx"]
+
+burn-cpu-runtime = ["burn-cpu-converter", "dep:burn-tensor", "dep:burn-ndarray", "dep:getrandom"]
+cann-runtime = ["cann-converter"]
+# Device-free backend validation; does not enable the native converter or DDK.
+cann-runtime-mock = []
+coreml-runtime = ["coreml-converter", "objc", "block"]
+# Write runnable `.mlmodelc` bundles in pure Rust (`ConvertedGraph::write_coreml_bundle`,
+# `CoremlCompileRoute::RustExport`) for Apple targets without `MLModel.compileModel`.
+coreml-export = ["coreml-converter", "dep:mlmodelc-export"]
+litert-runtime = ["litert-converter", "dep:litert", "dep:litert-sys"]
+onnx-runtime = ["onnx-converter", "ort", "ndarray"]
+trtx-runtime = ["trtx-converter", "dep:cudarc", "zstd-cache-compression"]
+
 # test feature for validation of RTX runtime
 trtx-enterprise = ["trtx-runtime", "trtx/enterprise"]
 zstd-cache-compression = ["dep:zstd"]
-litert-runtime = ["litert", "litert-sys", "dep:flatbuffers"]
-cann-runtime = ["dep:hiai-rs"]
-cann-runtime-mock = []
+
 native-examples = []
 wpt-embed-corpus = []
 webnn-wpt-tests = ["wpt-embed-corpus"]
@@ -192,7 +208,9 @@ MlTriangularOptions = []
 MlWhereSupportLimits = []
 
 [dependencies]
-clap = { version = "4.5", features = ["derive"] }
+postcard = { version = "1", optional = true, features = ["alloc"] }
+burn-tensor = { version = "0.21", optional = true, default-features = false, features = ["std"] }
+burn-ndarray = { version = "0.21", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_with = { version = "3.8", features = ["base64"] }
@@ -206,28 +224,32 @@ ndarray = { version = "0.17", optional = true }
 tempfile = "3.27"
 memmap2 = "0.9.11"
 libloading = { version = "0.9", optional = true }
-ort = { version = "=2.0.0-rc.13", optional = true, features = [
+# Keep the API level aligned with ORT_VERSION in the Makefile. ort defaults to
+# a newer API, which would reject our pinned runtime even with load-dynamic.
+ort = { version = "=2.0.0-rc.15", optional = true, default-features = false, features = [
     "ndarray",
     "half",
     "load-dynamic",
-    "api-27",
+    "api-29",
+    "tracing",
 ] }
-half = "2.4"
-trtx = { version = "0.9.1", optional = true }
+half = { version = "2.4", features = ["bytemuck"] }
+trtx = { version = "0.10.0", optional = true }
 litert = { version = "0.2.1", optional = true }
 litert-sys = { version = "0.2.1", optional = true }
 flatbuffers = { version = "25.12", optional = true }
 regex = "1.11"
 hiai-rs = { version = "0.1.0", optional = true }
-webnn-graph = { git = "https://github.com/rebeckerspecialties/webnn-graph", rev = "06628cbe69a4d6bf032a1f92b07b6431810d0203" }
-webnn-onnx-utils = "0.1.1"
-mlmodelc-export = { git = "https://github.com/rebeckerspecialties/mlmodelc-export", rev = "9ba3c3cbc57e2cbe16624fcfd0ea75062cf9dd89", default-features = false, optional = true }
+mlmodelc-export = { version = "0.2", default-features = false, optional = true }
+# The streaming `resolve_external_weights_with_consumer` API that file-backed CoreML source
+# conversion uses is not in a webnn-graph release yet.
+webnn-graph = { git = "https://github.com/rebeckerspecialties/webnn-graph", rev = "06628cbe69a4d6bf032a1f92b07b6431810d0203", default-features = false }
+webnn-onnx-utils = { version = "0.1.1", optional = true }
 
 cudarc = { version = "0.19", features = ["cuda-13020"], optional = true }
 log = "0.4.29"
 tracing = { version = "0.1.44", default-features = false, features = ["attributes", "std"] }
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-pretty_env_logger = { version = "0.5.0", optional = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "tracing-log"], optional = true }
 seahash = "4.1.0"
 dirs = "7.0.0"
 zstd = { version = "0.14", optional = true }
@@ -248,6 +270,7 @@ objc = { version = "0.2", path = "vendor/objc", optional = true, features = [
 ] } # without "exception" it builds on Linux using https://github.com/gnustep/libobjc2
 block = { version = "0.1", optional = true }
 pollster = { version = "1.0.1", optional = true }
+strum = { version = "0.28.0", features = ["derive"] }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 # Native CoreML targets require Objective-C exception handling.
@@ -261,6 +284,8 @@ cc = "1.0"
 seahash = "4.1.0"
 
 [dev-dependencies]
+clap = { version = "4.5", features = ["derive"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "tracing-log"] }
 serde_json = { version = "1.0", features = ["float_roundtrip"] }
 safetensors = "0.8"
 half = "2.4"
@@ -274,15 +299,14 @@ reqwest = { version = "0.12", default-features = false, features = [
     "rustls-tls",
 ] }
 libtest-mimic = "0.8.2"
-pretty_env_logger = "0.5.0"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+libc = "0.2"
 tokenizers = { version = "0.23", default-features = false, features = ["onig"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen-test = "0.3"
-
 
 [[test]]
 name = "run_wpt_conformance"
@@ -298,6 +322,17 @@ required-features = ["native-examples"]
 name = "smollm_mlcontext"
 path = "examples/smollm_mlcontext.rs"
 required-features = ["native-examples"]
+
+[[example]]
+name = "smollm2_coreml"
+path = "examples/smollm2_coreml.rs"
+required-features = ["native-examples", "coreml-runtime"]
+
+[[example]]
+name = "smollm2_coreml_device"
+path = "examples/smollm2_coreml_device.rs"
+crate-type = ["staticlib"]
+required-features = ["native-examples", "coreml-runtime"]
 
 [lib]
 name = "rustnn"
@@ -362,3 +397,7 @@ asset = [
     { from = "cmake/rustnnConfig.cmake", to = "rustnn/cmake" },
     { from = "cmake/rustnnConfigVersion.cmake", to = "rustnn/cmake" },
 ]
+
+# Burn uses rand on browser wasm targets, where entropy comes from Web Crypto.
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom = { version = "0.4", optional = true, features = ["wasm_js"] }

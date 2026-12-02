@@ -7,6 +7,8 @@ ONNX_PATH ?= target/graph.onnx
 COREML_PATH ?= target/graph.mlmodel
 COREMLC_PATH ?= target/graph.mlmodelc
 COREML_FEATURES ?= coreml-runtime,dynamic-inputs
+# Add coreml-export to qualify WPT_COREML_COMPILE_ROUTE=rust-export.
+WPT_COREML_FEATURES ?= coreml-runtime
 COREML_KV_CONFIG ?=
 TEST_FILTER ?=
 LITERT_PATH ?= target/graph.tflite
@@ -25,13 +27,15 @@ ORT_DIR ?= target/onnxruntime
 # SHA-512 that nuget.org publishes for ORT_VERSION; update both together.
 ORT_SOURCES ?= github nuget
 ORT_NUGET_SHA512 ?= 009e9845974a786b6923603b231f82ea1c5f1a84c74f15a8f5f659c7e8f93cd4863c120f2c0f31fd3a7a5879c1a3d587b6bfb3db732100b4e6464f18b62ebf60
-TRT_VERSION ?= 1.6.1.120
+TRT_VERSION ?= 1.7.1.116
 TRT_CUDA_VERSION ?= 13.4
-TRT_BASE ?= https://developer.nvidia.com/downloads/trt/rtx_sdk/secure/1.6
+TRT_BASE ?= https://developer.nvidia.com/downloads/trt/rtx_sdk/secure/1.7
 TRT_DIR ?= target/tensorrt-rtx
 TRT_SDK_DIR ?= $(TRT_DIR)/TensorRT-RTX-$(TRT_VERSION)
 CHROMEDRIVER_CACHE ?= $(CURDIR)/.cache/chromedriver
 CHROMEDRIVER ?= $(CHROMEDRIVER_CACHE)/chromedriver
+# Seconds wasm-bindgen-test waits for the browser WPT run; the suite builds every case in one test.
+WEBNN_WPT_TIMEOUT ?= 600
 
 # Platform detection
 UNAME_S := $(shell uname)
@@ -106,14 +110,15 @@ CANN_CROSS_ENV = CC_aarch64_unknown_linux_ohos=$(OHOS_SDK_NATIVE)/llvm/bin/clang
 	CANN_DDK=$(CANN_DDK) \
 	RUSTFLAGS="-Clink-arg=--target=aarch64-linux-ohos -Clink-arg=--sysroot=$(OHOS_SDK_NATIVE)/sysroot"
 
-.PHONY: build test fmt fmt-check lint run viz clean clean-all help \
+.PHONY: build test fmt fmt-check lint clean clean-all help \
 	coverage coverage-html coverage-lcov coverage-open coverage-clean \
 	docs-serve docs-build docs-clean ci-docs docs-api docs-capi docs-backend-ops docs-backend-ops-check \
+	fetch-webnn-spec generate-operation-data-types \
 	fetch-wpt require-wpt-cache test-wpt test-wpt-trtx test-wpt-litert test-wpt-coreml \
 	test-wpt-coreml-report build-coreml test-coreml benchmark-coreml-kv test-wpt-op test-wpt-report test-wpt-cann \
 	wpt-sync-onnx wpt-sync-litert wpt-sync-coreml wpt-sync-trtx wpt-sync-cann \
 	webnn-chromedriver test-webnn-wpt-chrome test-webnn-wpt-chrome-headless \
-	onnxruntime-download trtxruntime-download onnx onnx-validate coreml coreml-validate litert cann \
+	onnxruntime-download trtxruntime-download \
 	cann-build cann-device-test validate-cann-env validate-all-env capi-examples
 
 clean:
@@ -127,19 +132,31 @@ build:
 
 test:
 	@echo "Running rustfmt..."
-	$(CARGO) fmt
+	$(CARGO) fmt --all
 	@echo "Running clippy..."
-	$(CARGO) clippy --all-targets -- -D warnings
+	$(CARGO) clippy --workspace --all-targets -- -D warnings
 	@echo "Running tests..."
 	$(CARGO) test
 	@echo "Checking backend operator support report drift..."
 	$(MAKE) docs-backend-ops-check
 
+# Explicitly refresh the live source; generation reuses it for offline repeatability.
+fetch-webnn-spec:
+	mkdir -p target
+	curl --fail --location --retry 3 https://raw.githubusercontent.com/webmachinelearning/webnn/refs/heads/main/index.bs -o target/webnn-index.bs.tmp
+	mv target/webnn-index.bs.tmp target/webnn-index.bs
+
+target/webnn-index.bs:
+	$(MAKE) fetch-webnn-spec
+
+generate-operation-data-types: target/webnn-index.bs
+	python3 scripts/generate_operation_data_types.py
+
 fetch-wpt:
 	node scripts/fetch_wpt.mjs
 
 require-wpt-cache:
-	@test -d .cache/wpt/webnn || (echo "WPT cache is missing; run 'make fetch-wpt' first." >&2; exit 1)
+	@test -d "$(if $(WPT_DIR),$(WPT_DIR),.cache/wpt)/webnn" || (echo "WPT cache is missing; set WPT_DIR or run 'make fetch-wpt' first." >&2; exit 1)
 
 # Download Chrome for Testing's newest driver compatible with the Chrome on PATH.
 # Set CHROME=... to select a different installed Chrome binary, or
@@ -177,45 +194,62 @@ webnn-chromedriver:
 
 # Requires wasm-pack, Node.js, curl, and unzip. webdriver.json enables Chrome's WebNN feature.
 test-webnn-wpt-chrome: require-wpt-cache webnn-chromedriver
-	@env -u CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER WASM_BINDGEN_TEST_ADDRESS=127.0.0.1:0 RUSTFLAGS='-C target-feature=+reference-types --cfg=web_sys_unstable_apis' wasm-pack test --chrome --chromedriver "$(CHROMEDRIVER)" -- --test webnn_wpt -F webnn-runtime,webnn-wpt-tests -- --nocapture
+	@env -u CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER WASM_BINDGEN_TEST_ADDRESS=127.0.0.1:0 WASM_BINDGEN_TEST_TIMEOUT=$(WEBNN_WPT_TIMEOUT) RUSTFLAGS='-C target-feature=+reference-types --cfg=web_sys_unstable_apis' wasm-pack test --chrome --chromedriver "$(CHROMEDRIVER)" -- --test webnn_wpt -F webnn-runtime,webnn-wpt-tests -- --nocapture
 
 test-webnn-wpt-chrome-headless: require-wpt-cache webnn-chromedriver
-	@env -u CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER RUSTFLAGS='-C target-feature=+reference-types --cfg=web_sys_unstable_apis' wasm-pack test --headless --chrome --chromedriver "$(CHROMEDRIVER)" -- --test webnn_wpt -F webnn-runtime,webnn-wpt-tests -- --nocapture
+	@env -u CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER WASM_BINDGEN_TEST_TIMEOUT=$(WEBNN_WPT_TIMEOUT) RUSTFLAGS='-C target-feature=+reference-types --cfg=web_sys_unstable_apis' wasm-pack test --headless --chrome --chromedriver "$(CHROMEDRIVER)" -- --test webnn_wpt -F webnn-runtime,webnn-wpt-tests -- --nocapture
 
 # WPT conformance (requires Node.js, WPT cache; set WPT_BACKEND=onnx|trtx to pick backend)
 test-wpt: onnxruntime-download
-	$(ORT_ENV_VARS) $(CARGO) test --test run_wpt_conformance --features onnx-runtime -- --test-threads 1
+	$(ORT_ENV_VARS) $(CARGO) test --test run_wpt_conformance --features onnx-runtime --
 	$(MAKE) test-wpt-tolerance-parity
 
 test-wpt-trtx: onnxruntime-download trtxruntime-download
-	$(ORT_ENV_VARS) $(TRT_ENV_VARS) $(CARGO) test --test run_wpt_conformance --features "onnx-runtime,trtx-runtime" -- trtx --test-threads 1
+	$(ORT_ENV_VARS) $(TRT_ENV_VARS) $(CARGO) test --test run_wpt_conformance --features "onnx-runtime,trtx-runtime" -- trtx
+
+test-wpt-burn-cpu:
+	WPT_BACKEND=burn-cpu $(CARGO) test --release --test run_wpt_conformance --features burn-cpu-runtime -- $(TEST_FILTER)
+
+wpt-sync-burn-cpu: fetch-wpt
+	./scripts/update_expected_failures.sh burn-cpu 2>&1 | tee /tmp/wpt-burn-cpu.log || true
+	@grep -q -F '[WPT] result:' /tmp/wpt-burn-cpu.log
 
 test-wpt-litert:
 	@WPT_REPORT_JSON="$(WPT_REPORT_LITERT_JSON)" \
-	$(CARGO) test --test run_wpt_conformance --features "litert-runtime" -- litert --test-threads=1
+	$(CARGO) test --test run_wpt_conformance --features "litert-runtime" -- litert
 
 test-wpt-coreml:
-	WPT_BACKEND=coreml $(CARGO) test --test run_wpt_conformance --features coreml-runtime -- $(if $(TEST_FILTER),$(TEST_FILTER),coreml) --test-threads 1
+	WPT_BACKEND=coreml $(CARGO) test --test run_wpt_conformance --features $(WPT_COREML_FEATURES) -- $(if $(TEST_FILTER),$(TEST_FILTER),coreml)
 	$(MAKE) test-wpt-tolerance-parity
 
-.PHONY: test-wpt-tolerance test-wpt-tolerance-parity
-test-wpt-tolerance:
-	$(CARGO) test --test test_wpt_tolerance
+.PHONY: test-wpt-burn-cpu wpt-sync-burn-cpu test-wpt-tolerance test-wpt-tolerance-parity test-wpt-source-tolerance
+test-wpt-source-tolerance:
+	node --test scripts/wpt_bridge/source-tolerance.test.mjs scripts/wpt_bridge/wpt-tolerance-env.test.mjs
+test-wpt-tolerance: test-wpt-source-tolerance
+	$(CARGO) test --test test_wpt_tolerance --test test_wpt_report
 
 test-wpt-tolerance-parity: require-wpt-cache
 	$(CARGO) test --test test_wpt_tolerance strict_comparator_matches_upstream_javascript -- --ignored
 
 .PHONY: test-coreml-gather
 test-coreml-gather:
-	$(CARGO) test --no-default-features --features $(COREML_FEATURES) --test test_coreml_dynamic_gather --test test_coreml_gather_bounds -- $(TEST_FILTER) --test-threads=1
+	$(CARGO) test --no-default-features --features $(COREML_FEATURES) --test test_coreml_dynamic_gather --test test_coreml_gather_bounds -- $(TEST_FILTER)
 
 .PHONY: test-coreml-dtypes
 test-coreml-dtypes:
-	$(CARGO) test --no-default-features --features $(COREML_FEATURES) --test test_coreml_dtypes -- $(TEST_FILTER) --test-threads=1
+	$(CARGO) test --no-default-features --features $(COREML_FEATURES) --test test_coreml_dtypes -- $(TEST_FILTER)
+
+.PHONY: test-coreml-gelu
+test-coreml-gelu:
+	$(CARGO) test --no-default-features --features $(COREML_FEATURES) --test test_coreml_gelu --test test_coreml_gelu_precision -- $(TEST_FILTER)
+
+.PHONY: test-coreml-precision
+test-coreml-precision:
+	$(CARGO) test --no-default-features --features $(COREML_FEATURES) --test test_coreml_precision_pipeline -- $(TEST_FILTER)
 
 .PHONY: test-coreml-tensor-reuse
 test-coreml-tensor-reuse:
-	$(CARGO) test --no-default-features --features $(COREML_FEATURES) --test test_coreml_tensor_reuse -- $(TEST_FILTER) --test-threads=1
+	$(CARGO) test --no-default-features --features $(COREML_FEATURES) --test test_coreml_tensor_reuse -- $(TEST_FILTER)
 
 # Build every target, including examples and the separately run WPT harness.
 build-coreml:
@@ -224,7 +258,7 @@ build-coreml:
 # Ordinary integration suites use test_*. The live WPT and browser harnesses
 # have their own targets and corpus/device setup; do not run them here.
 test-coreml:
-	$(CARGO) test --lib --bins --test 'test_*' --no-default-features --features $(COREML_FEATURES) -- $(TEST_FILTER) --test-threads=1
+	$(CARGO) test --lib --test 'test_*' --no-default-features --features $(COREML_FEATURES) -- $(TEST_FILTER)
 
 # Defaults to self-contained attention/cache chaining with an independent oracle.
 benchmark-coreml-kv:
@@ -236,7 +270,7 @@ test-coreml-kv-benchmark:
 
 test-wpt-coreml-report:
 	@mkdir -p reports
-	WPT_REPORT_JSON=reports/wpt-conformance.json $(CARGO) test --test run_wpt_conformance --features coreml-runtime -- coreml --test-threads 1
+	WPT_REPORT_JSON=reports/wpt-conformance.json $(CARGO) test --test run_wpt_conformance --features $(WPT_COREML_FEATURES) -- coreml
 	$(MAKE) test-wpt-tolerance-parity
 
 test-wpt-cann: require-wpt-cache validate-cann-env
@@ -248,7 +282,7 @@ test-wpt-cann: require-wpt-cache validate-cann-env
 
 test-wpt-op: onnxruntime-download
 	@test -n "$(OP)" || (echo "Usage: make test-wpt-op OP=add" && exit 1)
-	$(ORT_ENV_VARS) $(CARGO) test --test run_wpt_conformance --features onnx-runtime -- $(OP) --test-threads 1
+	$(ORT_ENV_VARS) $(CARGO) test --test run_wpt_conformance --features onnx-runtime -- $(OP)
 
 WPT_BACKEND ?= onnx
 # Full WPT run with JSON/HTML reports; exits 0 even if trials fail (for nightly pages).
@@ -256,7 +290,7 @@ WPT_BACKEND ?= onnx
 test-wpt-report: fetch-wpt $(if $(filter onnx,$(WPT_BACKEND)),onnxruntime-download)
 	@mkdir -p reports
 	$(MAKE) test-wpt-tolerance-parity
-	@RUST_BACKTRACE=1 WPT_REPORT_JSON=reports/wpt-conformance.json $(ORT_ENV_VARS) $(CARGO) test --test run_wpt_conformance --features $(WPT_BACKEND)-runtime -- --test-threads 1
+	@RUST_BACKTRACE=1 WPT_REPORT_JSON=reports/wpt-conformance.json $(ORT_ENV_VARS) $(CARGO) test --test run_wpt_conformance --features $(WPT_BACKEND)-runtime --
 
 # ONNX: onnx_expected_failures.txt.
 wpt-sync-onnx: fetch-wpt
@@ -284,13 +318,17 @@ wpt-sync-cann: fetch-wpt
 	@grep -q -F '[WPT] result:' /tmp/wpt-cann.log
 
 fmt:
-	$(CARGO) fmt
+	$(CARGO) fmt --all
 
 fmt-check:
-	$(CARGO) fmt --check
+	$(CARGO) fmt --all --check
 
 lint:
-	$(CARGO) clippy --all-targets -- -D warnings
+	$(CARGO) clippy --workspace --all-targets -- -D warnings
+
+.PHONY: test-quantization-validation
+test-quantization-validation:
+	$(CARGO) test --test test_quantization_validation
 
 # ==============================================================================
 # Code Coverage Targets
@@ -320,13 +358,7 @@ coverage-clean:
 	rm -rf target/llvm-cov/
 	@echo "[OK] Coverage artifacts cleaned"
 
-run:
-	$(CARGO) run -- examples/sample_graph.json
 
-viz:
-	$(CARGO) run -- $(GRAPH_FILE) --export-dot $(DOT_PATH)
-	$(DOT) -Tpng $(DOT_PATH) -o $(PNG_PATH)
-	open $(PNG_PATH)
 
 
 onnxruntime-download:
@@ -352,12 +384,7 @@ trtxruntime-download:
 		echo "TensorRT-RTX $(TRT_VERSION) downloaded to $(TRT_SDK_DIR)"; \
 	fi
 
-onnx: onnxruntime-download
-	$(ORT_ENV_VARS) $(CARGO) run --features onnx-runtime -- $(GRAPH_FILE) --convert onnx --convert-output $(ONNX_PATH)
-	@echo "ONNX graph written to $(ONNX_PATH)"
 
-onnx-validate: onnx
-	$(ORT_ENV_VARS) $(CARGO) run --features onnx-runtime -- $(GRAPH_FILE) --convert onnx --convert-output $(ONNX_PATH) --run-onnx
 
 # Build, install, and execute the C and C++ API examples with ONNX Runtime.
 capi-examples: onnxruntime-download
@@ -370,18 +397,9 @@ capi-examples: onnxruntime-download
 	RUST_LOG="$(CAPI_RUST_LOG)" $(ORT_ENV_VARS) "$(CAPI_EXAMPLE_BUILD_DIR)/rustnn_c_example"
 	RUST_LOG="$(CAPI_RUST_LOG)" $(ORT_ENV_VARS) "$(CAPI_EXAMPLE_BUILD_DIR)/rustnn_cpp_example"
 
-coreml:
-	$(CARGO) run --features coreml-runtime -- $(GRAPH_FILE) --convert coreml --convert-output $(COREML_PATH)
-	@echo "CoreML graph written to $(COREML_PATH)"
 
-coreml-validate: coreml
-	$(CARGO) run --features coreml-runtime -- $(GRAPH_FILE) --convert coreml --convert-output $(COREML_PATH) --run-coreml --coreml-compiled-output $(COREMLC_PATH)
 
-litert:
-	$(CARGO) run --features litert-runtime -- $(GRAPH_FILE) --convert litert --convert-output $(LITERT_PATH)
 
-cann:
-	$(CARGO) run --features cann-runtime -- $(GRAPH_FILE) --convert cann --convert-output $(CANN_PATH)
 
 validate-cann-env:
 	@if ! rustup target list --installed | grep -qx aarch64-unknown-linux-ohos; then \
@@ -407,7 +425,7 @@ cann-device-test: validate-cann-env
 	CANN_DDK=$(CANN_DDK) \
 	./scripts/ohos-test-helper.sh $(filter-out $@,$(MAKECMDGOALS))
 
-validate-all-env: build test onnx-validate coreml-validate
+validate-all-env: build test
 	@echo "Full pipeline (build/test/convert/validate) completed."
 
 # ==============================================================================
@@ -439,7 +457,7 @@ docs-clean:
 
 # Rust API documentation (rustdoc). Warnings are errors so broken doc links fail CI.
 # The feature list matches what CI type-checks on Linux; coreml-runtime is macOS-only.
-DOCS_API_FEATURES ?= onnx-runtime,trtx-runtime,litert-runtime,cann-runtime,coreml-runtime,dynamic-inputs
+DOCS_API_FEATURES ?= onnx-runtime,trtx-runtime,litert-runtime,cann-runtime,coreml-runtime,burn-cpu-runtime,dynamic-inputs
 docs-api:
 	@echo "Building Rust API documentation..."
 	RUSTDOCFLAGS="-D warnings" $(CARGO) doc --no-deps --lib --features $(DOCS_API_FEATURES)
@@ -481,8 +499,11 @@ help:
 	@echo "  build              - Build the Rust project"
 	@echo "  test               - Run rustfmt, clippy, Rust tests, and backend report drift check"
 	@echo "  fmt                - Format Rust code"
-	@echo "  run                - Run with sample graph"
 	@echo "  clean              - Clean Rust build artifacts"
+	@echo ""
+	@echo "WebNN Specification:"
+	@echo "  fetch-webnn-spec   - Refresh the WebNN Bikeshed source in target/webnn-index.bs"
+	@echo "  generate-operation-data-types - Generate Rust allowed data type rules from the cached spec"
 	@echo ""
 	@echo "Code Coverage:"
 	@echo "  coverage           - Run tests with coverage (text output)"
@@ -492,13 +513,10 @@ help:
 	@echo "  coverage-clean     - Clean coverage artifacts"
 	@echo ""
 	@echo "Visualization:"
-	@echo "  viz                - Generate and open graph visualization"
 	@echo ""
 	@echo "ONNX Conversion:"
 	@echo "  onnxruntime-download - Download ONNX Runtime"
 	@echo "  trtxruntime-download - Download TensorRT-RTX SDK"
-	@echo "  onnx               - Convert graph to ONNX format"
-	@echo "  onnx-validate      - Convert and validate ONNX graph"
 	@echo ""
 	@echo "C and C++ API:"
 	@echo "  capi-examples      - Install the C API and build/run both dispatch examples"
@@ -510,6 +528,8 @@ help:
 	@echo "  test-wpt-report    - Run full WPT suite and write JSON/HTML reports (ignores trial failures)"
 	@echo "  test-wpt-trtx      - Run WPT suite via TensorRT (skips when GPU unavailable)"
 	@echo "  test-wpt-cann      - Run WPT conformance suite via CANN on device"
+	@echo "  test-wpt-burn-cpu  - Run WPT suite via Burn NdArray CPU"
+	@echo "  wpt-sync-burn-cpu  - Regenerate Burn CPU expected failures"
 	@echo "  test-wpt-litert    - Run WPT suite via LiteRT"
 	@echo "  wpt-sync-onnx      - Regenerate ONNX expected-failures"
 	@echo "  wpt-sync-litert    - Regenerate LiteRT expected-failures"
@@ -521,18 +541,15 @@ help:
 	@echo "  test-webnn-wpt-chrome-headless - Run the browser WebNN WPT tests headlessly"
 	@echo ""
 	@echo "CoreML Conversion:"
-	@echo "  coreml             - Convert graph to CoreML format"
-	@echo "  coreml-validate    - Convert and validate CoreML graph"
 	@echo "  benchmark-coreml-kv - Measure KV-cache reuse with COREML_KV_CONFIG=..."
 	@echo "  build-coreml       - Build all targets with CoreML and dynamic inputs (macOS)"
 	@echo "  test-coreml        - Run CoreML unit/integration tests (optional TEST_FILTER=triangular)"
+	@echo "  test-coreml-precision - Test explicit FP16 rounding and native Pipeline stage interfaces"
 	@echo "                       Set COREML_FEATURES=coreml-runtime to disable dynamic inputs"
 	@echo ""
 	@echo "LiteRT Conversion:"
-	@echo "  litert             - Convert graph to LiteRT/TFLite format"
 	@echo ""
 	@echo "CANN:"
-	@echo "  cann               - Convert graph to CANN/HiAI format"
 	@echo "  cann-build    		- Cross-compile rustnn for OHOS via cargo"
 	@echo "  cann-device-test   - Test on device via scripts/ohos-test-helper.sh"
 	@echo ""
@@ -554,3 +571,9 @@ help:
 	@echo "Note: Python bindings are available in the pywebnn package:"
 	@echo "      https://github.com/rustnn/pywebnn"
 	@echo ""
+
+.PHONY: check-converters
+check-converters:
+	@set -e; for backend in onnx coreml litert trtx cann burn-cpu; do \
+	    $(CARGO) check --no-default-features --all-targets --features $$backend-converter; \
+	done
