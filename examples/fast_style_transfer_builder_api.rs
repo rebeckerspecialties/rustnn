@@ -2,6 +2,7 @@
 // (Apache 2.0)
 use std::{
     fmt,
+    io::IsTerminal,
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -13,7 +14,7 @@ use rustnn::mlcontext::{
     MLContext, MLContextOptions, MLGraphBuilder, MLNamedOperands, MLNamedTensors, MLOperand,
     MLOperandDescriptor, MLPowerPreference, MLTensorDescriptor,
 };
-use rustnn::operator_enums::MLOperandDataType;
+use rustnn::operator_enums::{MLOperandDataType, MLPaddingMode};
 use rustnn::operator_options::{
     MLConv2dOptions, MLConvTranspose2dOptions, MLPadOptions, MLReduceOptions,
 };
@@ -508,7 +509,7 @@ fn reflection_pad(
     let padding = vec![0, 0, amount, amount];
     let options = MLPadOptions {
         label: label.to_string(),
-        mode: "reflection".to_string(),
+        mode: MLPaddingMode::Reflection,
         ..Default::default()
     };
     builder
@@ -526,8 +527,8 @@ fn conv2d(
     let options = MLConv2dOptions {
         label: label.to_string(),
         strides: strides.map(Vec::from).unwrap_or_default(),
-        input_layout: crate::operator_enums::MLInputOperandLayout::Nchw,
-        filter_layout: crate::operator_enums::MLConv2dFilterOperandLayout::Oihw,
+        input_layout: rustnn::operator_enums::MLInputOperandLayout::Nchw,
+        filter_layout: rustnn::operator_enums::MLConv2dFilterOperandLayout::Oihw,
         ..Default::default()
     };
     builder
@@ -547,8 +548,8 @@ fn conv_transpose2d(
         padding: vec![0, 1, 0, 1],
         strides: vec![2, 2],
         output_sizes: Some(Vec::from(output_sizes)),
-        input_layout: crate::operator_enums::MLInputOperandLayout::Nchw,
-        filter_layout: crate::operator_enums::MLConvTranspose2dFilterOperandLayout::Iohw,
+        input_layout: rustnn::operator_enums::MLInputOperandLayout::Nchw,
+        filter_layout: rustnn::operator_enums::MLConvTranspose2dFilterOperandLayout::Iohw,
         ..Default::default()
     };
     builder
@@ -955,7 +956,15 @@ async fn load_weights(
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    pretty_env_logger::init();
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::builder()
+                .with_default_directive(tracing_subscriber::filter::LevelFilter::ERROR.into())
+                .from_env_lossy(),
+        )
+        .with_writer(std::io::stderr)
+        .with_ansi(std::io::stderr().is_terminal())
+        .try_init();
     let args = Args::parse();
     ensure!(args.num_inferences >= 1, "--num-inferences must be >= 1");
 

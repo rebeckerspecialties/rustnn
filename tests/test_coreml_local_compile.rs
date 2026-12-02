@@ -17,6 +17,8 @@ use rustnn::operator_enums::MLOperandDataType;
 fn source_bundle_compiles_locally_and_carries_native_state_for_six_turns() {
     let mut options = RustNNOptions::default();
     options.coreml.reuse_tensor_storage = true;
+    // The local exporter is opt-in on targets that have Apple's compiler.
+    options.coreml.compile_route = rustnn::mlcontextoptions::CoremlCompileRoute::RustExport;
     let mut context = MLContext::create(
         &MLContextOptions::new(MLPowerPreference::Default, false)
             .with_rustnn_backend_hint(Backend::Coreml)

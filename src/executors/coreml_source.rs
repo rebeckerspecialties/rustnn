@@ -174,7 +174,14 @@ mod tests {
                         .unwrap()
                         .cast(),
                 );
-                let outputs = collect_outputs(result.0, session.model.model, None).unwrap();
+                let outputs = collect_outputs(
+                    result.0,
+                    session.model.model,
+                    &session.model.aliases,
+                    None,
+                    &std::collections::HashMap::new(),
+                )
+                .unwrap();
                 let [out] = outputs.as_slice() else {
                     panic!("unexpected outputs: {outputs:?}")
                 };

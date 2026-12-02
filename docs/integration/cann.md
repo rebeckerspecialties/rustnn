@@ -10,7 +10,8 @@ and the backend (`src/backends/cann.rs`) runs it in a HiAI session.
 | Feature | Use |
 |---|---|
 | `cann-runtime` | Real device execution requires `aarch64-unknown-linux-ohos` and the HiAI DDK; CI also checks compilation on the host |
-| `cann-runtime-mock` | Compiles the converter and backend without a device; graph builds succeed, dispatch fails. Used by `cargo test --lib --features cann-runtime-mock` in CI |
+| `cann-runtime-mock` | Device-free backend validation and placeholder conversion; no DDK dependency, dispatch fails |
+| `cann-converter` | Builds offline models using the HiAI DDK, without rustnn execution |
 
 CANN is never selected automatically: request it with
 `MLContextOptions::with_rustnn_backend_hint(Backend::Cann)`. The backend reports one `Npu` device.
@@ -50,16 +51,29 @@ it prints `[OK]` and `[FAIL]` lines per step.
 
 ## Supported operations
 
-The converter accepts the operations listed by `is_supported_op` in `src/converters/cann.rs`
-and rejects everything else at build time. The CANN column of the generated
-[operator support report](https://rustnn.github.io/rustnn/development/backend-operator-support/) is the current list.
+The converter accepts the operations handled by the dedicated lowering blocks and the
+`webnn_op_to_hiai` kernel map in `src/converters/cann.rs`, and rejects everything else at
+build time. Graph building rejects `bfloat16` and
+`float8e4m3` operands, including constants and intermediate results, with both the real
+and mock runtime. The CANN column of the generated
+[operator support report](https://rustnn.github.io/rustnn/development/backend-operator-support/) is not filled in;
+the device state is recorded in `tests/wpt_conformance/cann_expected_failures.txt`.
+
+The kernels cap at rank 4: an elementwise graph with rank-5 operands is lowered with its
+leading two dimensions folded into one when that preserves its broadcasts, and the backend
+folds the device shapes to match.
+
 WPT conformance runs on the device as well: `make test-wpt-cann` cross-compiles the harness
 with the corpus embedded (`wpt-embed-corpus` feature), pushes it with the HiAI libraries over
 `hdc`, runs it single-threaded and retrieves the JSON report; `make wpt-sync-cann` regenerates
 `tests/wpt_conformance/cann_expected_failures.txt`. CI checks the host build and mock library tests; device WPT requires the OpenHarmony hardware.
 
-## Conversion without a device
+## Conversion without execution
 
-`cargo run --features cann-runtime -- graph.webnn --convert cann --convert-output model.cann`
-writes the encoded model (`make cann` wraps it for the sample graph). With `cann-runtime-mock`
-the encoder returns a placeholder, which is enough to check operator coverage on a desktop.
+Enable `cann-converter` with default features disabled and call `CannConverter` or
+`ConverterRegistry`. Conversion compiles a GE graph through the HiAI DDK; the DDK is
+required even when `cann-runtime` is disabled.
+
+For device-free validation use `cann-runtime-mock` with defaults disabled. It does not
+enable `cann-converter` or the DDK. If `cann-converter` is also enabled, conversion uses
+the native adapter; execution still requires `cann-runtime`.

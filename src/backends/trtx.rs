@@ -1,4 +1,4 @@
-//! NVIDIA TensorRT-RTX backend (`trtx-runtime` and `trtx-runtime-mock` features).
+//! NVIDIA TensorRT-RTX backend (`trtx-runtime` feature).
 //!
 //! Graphs are lowered with [`TrtxConverter`] straight into a TensorRT network, built into an
 //! engine, and executed with device tensors on a CUDA stream. Constants are marked
@@ -14,7 +14,6 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::MaybeUninit;
 use std::ops::Deref;
-use std::rc::Rc;
 use std::sync::LazyLock;
 
 use cudarc::driver::CudaSlice;
@@ -39,6 +38,7 @@ use crate::backends::caching::PersistentCache;
 #[cfg(feature = "zstd-cache-compression")]
 use crate::backends::caching::ZstdCompressedFileCache as TrtxCache;
 use crate::converters::TrtxConverter;
+use crate::converters::trtx_logger as LOGGER;
 use crate::error::Error;
 
 use crate::error::GraphBuilderError;
@@ -307,10 +307,6 @@ impl std::fmt::Debug for TrtxContext<'_> {
     }
 }
 
-// TODO: should make logger static or remove from API. It is anyway a global for TRT
-pub(crate) static LOGGER: std::sync::LazyLock<trtx::Logger> =
-    std::sync::LazyLock::new(|| trtx::Logger::log_crate().unwrap());
-
 impl<'context> TrtxContext<'context> {
     pub(crate) fn new(cuda_device_idx: u32, options: Option<&RustNNOptions>) -> TrtxResult<Self> {
         // this retains the primary context
@@ -418,7 +414,6 @@ pub(crate) struct TrtxBuilder<'builder> {
     runtime: Arc<Mutex<trtx::Runtime<'builder>>>,
     device_cache_id: String,
     operands: HashMap<String, MLOperand>,
-    strings: Vec<String>, //_parser: Option<OnnxParser<'builder>>,
     caching_enabled: bool,
     #[cfg(not(feature = "trtx-enterprise"))]
     runtime_cache_enabled: bool,
@@ -473,7 +468,7 @@ impl<'context, 'builder> MLBackendBuilder<'context, 'builder> for TrtxBuilder<'c
         let mut hash_key: Option<String> = None;
 
         let non_refittable_constants =
-            crate::converters::TrtxConverter::gather_baked_constant_operand_ids(&graph);
+            crate::converters::TrtxConverter::gather_baked_constant_operand_ids(&graph)?;
         // Dead constants (no consumer) are eliminated by the TensorRT builder and
         // have no refit prototype; they are neither marked refittable nor refitted.
         // They do not take part in the caching decision: their values cannot
@@ -482,13 +477,22 @@ impl<'context, 'builder> MLBackendBuilder<'context, 'builder> for TrtxBuilder<'c
             crate::converters::TrtxConverter::unused_constant_operand_ids(&graph);
 
         // no caching for non_refittable_constants for now, non_refittable_constants will end up in
-        // the engine and potentially grow our cache to much. We should only consider including
-        // weights into engines for very small constants
-        if self.caching_enabled && non_refittable_constants.is_empty() {
-            let key =
-                // if deciding to do hashing for non_refittable_constants
-                //graph.hash_identifier(&TRTX_SUFFIX, WeightsToHash::Some(&non_refittable_constants));
-                graph.hash_identifier(&TRTX_SUFFIX_ENGINES, WeightsToHash::None);
+        // the engine and potentially grow our cache to much.
+        // We allow putting small non-refittable constants into the engine
+        if self.caching_enabled
+            && non_refittable_constants.iter().all(|&c| {
+                graph.operands[c as usize]
+                    .descriptor
+                    .element_count()
+                    .expect("gather_baked_constant_operand_ids fails on dynamic constants!")
+                    < 128 // 128 elements were chosen arbitrarily as the threshold for "small" constants
+            })
+        {
+            let key = graph.hash_identifier(
+                &TRTX_SUFFIX_ENGINES,
+                WeightsToHash::Some(&non_refittable_constants),
+            );
+
             if let Ok(cache) = ENGINE_CACHE.as_ref()
                 && let Ok(engine) = cache.get(&key)
             {
@@ -514,8 +518,6 @@ impl<'context, 'builder> MLBackendBuilder<'context, 'builder> for TrtxBuilder<'c
                 .take()
                 .expect("Frontend API should prevent TrtxBuilder::build to be called twice");
             crate::converters::TrtxConverter::build_network(&graph, &mut network)?;
-            let non_refittable_constants =
-                crate::converters::TrtxConverter::gather_baked_constant_operand_ids(&graph);
             for constant_id in graph.constant_operand_ids_to_handles.keys() {
                 if !non_refittable_constants.contains(constant_id)
                     && !unused_constants.contains(constant_id)
@@ -680,7 +682,7 @@ impl<'context, 'builder> MLBackendBuilder<'context, 'builder> for TrtxBuilder<'c
                 .map_err(|e| crate::error::Error::GraphBuildError { source: e.into() })?;
         }
         let exec = engine
-            .create_execution_context_with_config(Rc::new(runtime_config))
+            .create_execution_context_with_config(Arc::new(runtime_config))
             .map_err(|e| crate::error::Error::GraphBuildError { source: e.into() })?;
 
         MLGraph::new(
@@ -732,7 +734,6 @@ impl<'context> MLBackendContext<'context> for TrtxContext<'context> {
             device_cache_id: self.device_cache_id.clone(),
             cuda_context: Arc::clone(&self.cuda_ctx),
             operands: HashMap::new(),
-            strings: vec![],
             caching_enabled: self.options.engine_caching,
             #[cfg(not(feature = "trtx-enterprise"))]
             runtime_cache_enabled: self.options.runtime_cache,
@@ -977,52 +978,57 @@ impl<'context> MLBackendContext<'context> for TrtxContext<'context> {
 
 impl ListDevices for TrtxContext<'_> {
     fn list_devices() -> Vec<crate::backend_selection::BackendDevice> {
+        Self::try_list_devices().unwrap_or_default()
+    }
+
+    fn try_list_devices() -> crate::error::Result<Vec<crate::backend_selection::BackendDevice>> {
+        let failure = |message: String| crate::error::Error::ContextCreationError {
+            source: message.into(),
+        };
         trace!("Enumerating Trtx devices");
-        let Ok(()) = result::init() else {
-            warn!("Could not enumerate CUDA devices for TensorRT RTX");
-            return Vec::new();
-        };
-        let Ok(device_count) = result::device::get_count() else {
-            warn!("Could not get CUDA device count for TensorRT RTX");
-            return Vec::new();
-        };
+        // cudarc panics on a missing driver library before it can return a CUDA error.
+        // SAFETY: Loads the system CUDA driver from trusted library search paths.
+        if !unsafe { sys::is_culib_present() } {
+            return Err(failure("CUDA driver library not found".into()));
+        }
+        result::init().map_err(|e| failure(format!("CUDA initialization failed: {e}")))?;
+        let device_count = result::device::get_count()
+            .map_err(|e| failure(format!("CUDA device enumeration failed: {e}")))?;
 
         let mut devices = Vec::new();
+        let mut device_errors = Vec::new();
         for cuda_device_idx in 0..device_count {
-            let Ok(device) = result::device::get(cuda_device_idx) else {
-                continue;
+            let inspect = || -> std::result::Result<_, DriverError> {
+                let device = result::device::get(cuda_device_idx)?;
+                // SAFETY: `device` is a valid handle returned by CUDA.
+                let major = unsafe {
+                    result::device::get_attribute(
+                        device,
+                        sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
+                    )?
+                };
+                Ok(major)
             };
-
-            // SAFETY: `device` is returned by `result::device::get`, so it is a valid CUdevice.
-            let Ok(major) = (unsafe {
-                result::device::get_attribute(
-                    device,
-                    sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
-                )
-            }) else {
-                continue;
-            };
-
-            // SAFETY: `device` is returned by `result::device::get`, so it is a valid CUdevice.
-            let Ok(minor) = (unsafe {
-                result::device::get_attribute(
-                    device,
-                    sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
-                )
-            }) else {
-                continue;
-            };
-
-            // Accept Ampere+ devices only (compute capability >= 8.0).
-            if major > 8 || (major == 8 && minor >= 0) {
-                devices.push(crate::backend_selection::BackendDevice::Trtx {
-                    cuda_device_idx: cuda_device_idx as u32,
-                });
+            match inspect() {
+                Ok(major) if major >= 8 => {
+                    devices.push(crate::backend_selection::BackendDevice::Trtx {
+                        cuda_device_idx: cuda_device_idx as u32,
+                    });
+                }
+                Ok(major) => device_errors.push(format!(
+                    "CUDA device {cuda_device_idx}: compute capability {major}.x requires >= 8.0"
+                )),
+                Err(error) => device_errors.push(format!(
+                    "CUDA device {cuda_device_idx}: discovery failed: {error}"
+                )),
             }
+        }
+        if devices.is_empty() && !device_errors.is_empty() {
+            return Err(failure(device_errors.join("; ")));
         }
 
         info!("Found Trtx devices {devices:?} from {device_count} CUDA devices");
-        devices
+        Ok(devices)
     }
 }
 
@@ -1034,7 +1040,7 @@ mod tests {
 
     #[test]
     fn test_context_creation() {
-        let _ = pretty_env_logger::try_init();
+        crate::instrumentation::test_support::init_subscriber();
         use crate::{backends::trtx::TrtxContext, mlcontext::ListDevices};
         let devices = TrtxContext::list_devices();
         let context = if let [first, ..] = devices.as_slice() {
@@ -1048,7 +1054,7 @@ mod tests {
 
     #[test]
     fn test_builder() {
-        let _ = pretty_env_logger::try_init();
+        crate::instrumentation::test_support::init_subscriber();
         let devices = TrtxContext::list_devices();
         let mut context = if let [first, ..] = devices.as_slice() {
             TrtxContext::new(*first.as_trtx_device().unwrap(), None).unwrap()
@@ -1061,7 +1067,7 @@ mod tests {
 
     #[test]
     fn test_create_tensors() {
-        let _ = pretty_env_logger::try_init();
+        crate::instrumentation::test_support::init_subscriber();
         let devices = TrtxContext::list_devices();
         let mut context = if let [first, ..] = devices.as_slice() {
             TrtxContext::new(*first.as_trtx_device().unwrap(), None).unwrap()
@@ -1091,7 +1097,7 @@ mod tests {
     #[test]
     #[should_panic = "assertion failed: dst.len() >= src.len()"]
     fn test_write_too_large_tensor() {
-        let _ = pretty_env_logger::try_init();
+        crate::instrumentation::test_support::init_subscriber();
         let devices = TrtxContext::list_devices();
         let mut context = if let [first, ..] = devices.as_slice() {
             TrtxContext::new(*first.as_trtx_device().unwrap(), None).unwrap()

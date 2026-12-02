@@ -688,8 +688,15 @@ mod native_tests {
             let changes = apply(&mut m);
             assert_eq!(changes.values().sum::<usize>(), 1);
         }
-        let native =
-            compile_model(m.encode_to_vec(), c.weights_data, DeviceType::Cpu, false).unwrap();
+        let native = compile_model(
+            m.encode_to_vec(),
+            c.weights_data,
+            DeviceType::Cpu,
+            false,
+            false,
+            crate::mlcontextoptions::CoremlCompileRoute::Auto,
+        )
+        .unwrap();
         let bytes = data
             .iter()
             .flat_map(|n| n.to_le_bytes())
@@ -707,6 +714,7 @@ mod native_tests {
                 "y".into(),
                 g.operands[g.output_operands[0] as usize].descriptor.clone(),
             )]),
+            None,
         )
         .unwrap();
         out["y"]
@@ -829,6 +837,8 @@ mod native_tests {
                 c.weights_data,
                 DeviceType::Cpu,
                 false,
+                false,
+                crate::mlcontextoptions::CoremlCompileRoute::Auto,
             )
             .unwrap();
             let xb = xs.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
@@ -856,6 +866,7 @@ mod native_tests {
                     "y".into(),
                     g.operands[g.output_operands[0] as usize].descriptor.clone(),
                 )]),
+                None,
             )
             .unwrap();
             for (i, bytes) in actual["y"].chunks_exact(4).enumerate() {

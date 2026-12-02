@@ -13,6 +13,8 @@ use crate::mlgraphbuilder::infer_operation_descriptors;
 #[derive(Clone, Debug, Default)]
 pub(crate) struct GraphRecorder {
     graph: GraphInfo,
+    bypass_allowed_data_types_checks: bool,
+    allow_int4_uint4: bool,
 }
 
 impl GraphRecorder {
@@ -22,6 +24,16 @@ impl GraphRecorder {
 
     pub(crate) fn graph(&self) -> &GraphInfo {
         &self.graph
+    }
+
+    pub(crate) fn with_bypass_allowed_data_types_checks(mut self, bypass: bool) -> Self {
+        self.bypass_allowed_data_types_checks = bypass;
+        self
+    }
+
+    pub(crate) fn with_allow_int4_uint4(mut self, allow: bool) -> Self {
+        self.allow_int4_uint4 = allow;
+        self
     }
 
     pub(crate) fn set_quantized(&mut self, quantized: bool) {
@@ -46,13 +58,12 @@ impl GraphRecorder {
         id
     }
 
-    /// Appends a constant and optionally associates its external tensor name.
+    /// Appends a constant and its data.
     pub(crate) fn add_constant(
         &mut self,
         name: Option<String>,
         descriptor: OperandDescriptor,
         data: ConstantData,
-        tensor_name: Option<String>,
     ) -> u32 {
         let id = self.graph.operands.len() as u32;
         self.graph.operands.push(Operand {
@@ -61,11 +72,6 @@ impl GraphRecorder {
             name,
         });
         self.graph.constant_operand_ids_to_handles.insert(id, data);
-        if let Some(tensor_name) = tensor_name {
-            self.graph
-                .id_to_constant_tensor_operand_map
-                .insert(id, tensor_name);
-        }
         id
     }
 
@@ -101,7 +107,12 @@ impl GraphRecorder {
         let descriptors = if output_ids.is_empty() {
             Vec::new()
         } else {
-            infer_operation_descriptors(&operation, &self.graph)?
+            infer_operation_descriptors(
+                &operation,
+                &self.graph,
+                self.bypass_allowed_data_types_checks,
+                self.allow_int4_uint4,
+            )?
         };
         let label = (!operation.label().is_empty()).then(|| operation.label().to_string());
         let operands = output_ids
@@ -215,7 +226,6 @@ mod tests {
                 data: 1.0f32.to_le_bytes().to_vec(),
                 label: None,
             },
-            None,
         );
         let output_id = recorder.next_output_ids(1)[0];
         let outputs = recorder
