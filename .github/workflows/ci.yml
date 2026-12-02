@@ -39,7 +39,10 @@ jobs:
         run: |
           if [ "$RUNNER_OS" = "Linux" ]; then
             sudo apt-get update
-            sudo apt-get install -y protobuf-compiler
+            sudo apt-get install -y protobuf-compiler libclang-21-dev
+            # trtx-sys generates its autocxx bindings with libclang. On ubuntu-latest (26.04) the
+            # default libclang 22 produces C++ that GCC 15 rejects; libclang 21 works.
+            echo "LIBCLANG_PATH=/usr/lib/llvm-21/lib" >> "$GITHUB_ENV"
           elif [ "$RUNNER_OS" = "macOS" ]; then
             brew install protobuf
           else
@@ -196,7 +199,8 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y doxygen
+          sudo apt-get install -y doxygen libclang-21-dev
+          echo "LIBCLANG_PATH=/usr/lib/llvm-21/lib" >> "$GITHUB_ENV"
           cargo install cbindgen --version 0.29.4 --locked
           pip install -r docs/requirements.txt
 
@@ -221,7 +225,8 @@ jobs:
       - name: Install protobuf compiler and cargo-c
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler
+          sudo apt-get install -y protobuf-compiler libclang-21-dev
+          echo "LIBCLANG_PATH=/usr/lib/llvm-21/lib" >> "$GITHUB_ENV"
           brew install cargo-c
           protoc --version
 
