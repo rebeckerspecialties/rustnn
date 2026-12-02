@@ -1203,6 +1203,8 @@ mod tests {
                 Some(weights.clone()),
                 DeviceType::Cpu,
                 false,
+                false,
+                crate::mlcontextoptions::CoremlCompileRoute::Auto,
             )
             .unwrap();
             let outputs = run_coreml_bytes(
@@ -1220,6 +1222,7 @@ mod tests {
                         .descriptor
                         .clone(),
                 )]),
+                None,
             )
             .unwrap();
             let actual = outputs["y"]
@@ -1332,6 +1335,8 @@ mod tests {
                 Some(storage.into_memory()),
                 DeviceType::Cpu,
                 false,
+                false,
+                crate::mlcontextoptions::CoremlCompileRoute::Auto,
             )
             .unwrap();
             let actual = run_coreml_bytes(
@@ -1349,6 +1354,7 @@ mod tests {
                         .descriptor
                         .clone(),
                 )]),
+                None,
             )
             .unwrap();
             let actual = actual["y"]

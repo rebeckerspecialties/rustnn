@@ -5,3 +5,5 @@ This patch must remain explicit when updating the dependency; GNUstep objc_msg_l
 Formatting: Rust 1.97 cargo fmt --all; kept as a separate style-only commit from the functional ABI change.
 
 Lint compatibility: allow only the frozen upstream missing_docs, missing_abi, deprecated and cargo-clippy cfg diagnostics within this vendored crate. RustNN keeps its strict warning policy; no ABI or inference behavior changes.
+
+Workspace compatibility: inside the RustNN workspace this path dependency is a workspace member, so `cargo clippy --workspace --all-targets -- -D warnings` also lints it and its tests. The crate additionally allows `improper_ctypes_definitions` (its test helpers) and `clippy::all`.

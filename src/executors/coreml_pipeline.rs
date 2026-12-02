@@ -387,6 +387,7 @@ mod native_tests {
                     },
                 )]),
                 &outputs,
+                None,
             )
             .unwrap();
             for (name, delta) in [("hidden", 2.0), ("y", 4.0)] {

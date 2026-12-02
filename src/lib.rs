@@ -17,8 +17,8 @@
 //!   [`operators::Operation`] variants. It is backend-agnostic and round-trips through the
 //!   `.webnn` text and JSON formats of the `webnn-graph` crate via [`loader`] and
 //!   [`webnn_json`].
-//! * **Legacy pipeline.** [`load_graph_from_path`], [`GraphValidator`], the
-//!   [`ConverterRegistry`] and the functions in [`executors`] run a stored graph without an
+//! * **Legacy pipeline.** [`load_graph_from_path`], [`ConverterRegistry`] and the
+//!   functions in [`executors`] run a stored graph without an
 //!   `MLContext`. Executors reload the converted model on every call and have no device
 //!   tensors. The converters are shared with the backends; new code should go through the
 //!   WebNN API.
@@ -69,42 +69,59 @@
 //!
 //! # Diagnostics
 //!
-//! Library users install their own [`tracing`] subscriber; the CLI installs one filtered by
+//! Library users install their own [`tracing`] subscriber, optionally filtered by
 //! `RUST_LOG`. Spans identify contexts, graphs, files and calls. Targets are module paths, so
 //! filters can select a backend or subsystem. Instrumented public calls record errors on their
 //! spans before returning them. See the environment variables below for converter dumps.
 //!
 //! # Cargo features
 //!
-//! Backends are opt-in. Without a runtime feature the crate still validates graphs and
-//! converts them to ONNX and CoreML protobufs, but [`mlcontext::MLContext::create`] fails
-//! with [`error::Error::NoBackendAvailable`].
+//! Default features are `onnx-converter` and `burn-cpu-runtime`. Burn CPU is selected
+//! after every other eligible backend. Each `<backend>-runtime` enables its matching
+//! `<backend>-converter`; converter features expose serialization without rustnn execution.
+//! With `default-features = false`, enable only the converters or runtimes you need.
+//! Without a runtime, [`mlcontext::MLContext::create`] returns
+//! [`error::Error::NoBackendAvailable`]; graph loading, builder validation and enabled
+//! converters remain available.
 //!
 //! | Feature | Effect |
 //! |---|---|
-//! | `onnx-runtime` | ONNX Runtime backend through the `ort` crate (dynamic loading, `ORT_DYLIB_PATH`) |
-//! | `trtx-runtime` | NVIDIA TensorRT-RTX backend through the `trtx` crate; `trtx-runtime-mock` builds without a GPU |
-//! | `trtx-enterprise` | `trtx-runtime` linked against full TensorRT 10 (`nvinfer`) instead of TensorRT-RTX; RTX-only features are compiled out (validation only) |
-//! | `coreml-runtime` | Apple CoreML backend on Apple targets; watchOS also requires `coreml-export` |
-//! | `coreml-export` | Emit compiled CoreML bundles locally in Rust; the runtime uses this route instead of Apple source compilation |
-//! | `litert-runtime` | LiteRT (TensorFlow Lite) backend through `litert-sys`; needs `flatc` at build time |
-//! | `cann-runtime` | Huawei CANN/HiAI backend on OpenHarmony; `cann-runtime-mock` validates without a device |
-//! | `webnn-runtime` | Browser WebNN backend for `wasm32-unknown-unknown` (`webnn-wpt-tests` embeds the WPT corpus) |
-//! | `dynamic-inputs` | Accept [`graph::Dimension::Dynamic`] shapes bounded by `max_size` |
-//! | `zstd-cache-compression` | Compress the on-disk engine caches (enabled by `trtx-runtime`) |
+//! | `onnx-converter` | ONNX protobuf generation and `protos::onnx` (default) |
+//! | `coreml-converter` | CoreML MLProgram protobufs and weights; works on non-Apple hosts |
+//! | `litert-converter` | TFLite FlatBuffer generation; needs `flatc`, no LiteRT library |
+//! | `burn-cpu-converter` | Portable Burn execution-plan serialization; no Burn tensor dependencies |
+//! | `trtx-converter` | Serialized TensorRT-RTX engines through `trtx`; conversion requires the NVIDIA SDK and GPU |
+//! | `cann-converter` | HiAI offline models through `hiai-rs`; conversion requires the CANN DDK |
+//! | `onnx-runtime` | ONNX Runtime execution through `ort` (dynamic loading, `ORT_DYLIB_PATH`) |
+//! | `coreml-export` | Pure-Rust `.mlmodelc` bundles through `mlmodelc-export`: `ConvertedGraph::write_coreml_bundle` and the `RustExport` compile route of [`mlcontextoptions::CoremlCompileRoute`]; required for CoreML on watchOS; works on non-Apple hosts |
+//! | `coreml-runtime` | Apple CoreML execution on Apple targets (macOS, iOS; tvOS, watchOS and visionOS build gates are present, see the CoreML guide); failing shims on other targets |
+//! | `litert-runtime` | LiteRT execution through `litert` and `litert-sys` |
+//! | `burn-cpu-runtime` | Burn NdArray CPU execution (default); no native runtime library |
+//! | `trtx-runtime` | TensorRT-RTX execution, CUDA tensors and compressed engine caches |
+//! | `cann-runtime` | Huawei CANN/HiAI execution on OpenHarmony |
+//! | `cann-runtime-mock` | Device-free CANN validation and placeholder conversion; no native dependencies, dispatch fails |
+//! | `webnn-runtime` | Browser WebNN graph replay and execution on `wasm32`; no serialized model converter |
+//! | `trtx-enterprise` | `trtx-runtime` linked against full TensorRT 10 (`nvinfer`) for validation |
+//! | `dynamic-inputs` | Enable ONNX/CoreML conversion of [`graph::Dimension::Dynamic`] shapes bounded by `max_size` |
+//! | `zstd-cache-compression` | Compress on-disk engine caches (enabled by `trtx-runtime`) |
 //! | `native-examples` | Build the larger examples (`fast_style_transfer_builder_api`, `smollm_mlcontext`) |
+//! | `capi` | C API exports and logging support |
+//! | `wpt-embed-corpus` | Embed the WPT corpus for targets without filesystem access |
+//! | `webnn-wpt-tests` | Browser WPT tests, including the embedded corpus |
 //!
 //! # Environment variables
 //!
 //! | Variable | Effect |
 //! |---|---|
-//! | `RUST_LOG` | Log and span filter; off unless set (`info` prints the selected backend, `rustnn=debug` adds the per-call spans) |
-//! | `RUSTNN_DEBUG` | `1` enables [`debug_print!`] output; `2` also writes the converted ONNX model |
-//! | `RUSTNN_DEBUG_ONNX_DIR` | Directory for the ONNX dump written when `RUSTNN_DEBUG=2` |
+//! | `RUST_LOG` | Log and span filter; off unless set (`info` prints the selected backend, `rustnn=debug` adds conversion diagnostics, tensor feed details and per-call spans) |
+//! | `RUSTNN_ONNX_DUMP_DIR` | When set, writes the converted ONNX model to `debug_webnn_onnx.onnx` in this directory |
 //! | `RUSTNN_TRTX_LOG_VERBOSITY` | TensorRT logger filter: `internal_error`, `error`, `warning`, `info` or `verbose` |
 //! | `TRTX_JSON_DUMP_PATH` | Directory for per-engine TensorRT layer dumps |
 //! | `ORT_DYLIB_PATH` | Path of the ONNX Runtime shared library loaded by `ort` |
 //! | `WPT_COREML_TENSOR_MODE` | WPT harness only: `baseline` (default), `persistent`, or `backings`; does not change library defaults |
+//! | `WPT_COREML_FLOAT16` | WPT harness only: `native` (default) or `exact` CoreML float16 lowering; does not change library defaults |
+//! | `WPT_COREML_COMPILE_ROUTE` | WPT harness only: `auto` (default), `native` or `rust-export` CoreML compile route; `rust-export` needs the `coreml-export` feature |
+//! | `WPT_COREML_BUNDLE_CACHE` | WPT harness only: directory for the CoreML compiled-bundle cache; unset (default) leaves it off |
 //!
 //! Persistent caches (TensorRT engines and the TensorRT runtime cache) live under the
 //! platform cache directory, `<cache_dir>/rustnn/<category>`; see [`backends::caching`].
@@ -114,10 +131,11 @@
 
 pub mod backend_selection;
 pub mod backends;
+#[cfg(feature = "burn-cpu-converter")]
+pub mod burn;
 #[cfg(feature = "capi")]
 pub mod capi;
 pub mod converters;
-pub mod debug;
 pub mod error;
 pub mod executors;
 pub mod graph;
@@ -129,6 +147,9 @@ pub mod loader;
 pub mod mlcontext;
 pub mod mlcontextoptions;
 pub mod mlgraphbuilder;
+#[path = "generated/operation_data_types.rs"]
+pub mod operation_data_types;
+pub mod operation_type_support;
 pub mod operator_enums;
 pub mod operator_options;
 pub mod operators;
@@ -136,13 +157,14 @@ pub mod protos;
 pub mod runtime_checks;
 pub mod shape_inference;
 pub mod tensor;
-pub mod validator;
 pub mod webnn_json;
 pub(crate) mod webnn_save;
 
 #[cfg(all(target_os = "macos", feature = "coreml-runtime"))]
 pub use executors::coreml;
 
+#[cfg(feature = "coreml-export")]
+pub use converters::CoremlBundleStats;
 #[cfg(feature = "litert-runtime")]
 pub use converters::litert::LiteRtConverter;
 pub use converters::{
@@ -162,5 +184,4 @@ pub use graph::{ConstantData, DataType, GraphInfo, Operand, OperandDescriptor, O
 pub use graphviz::graph_to_dot;
 pub use loader::load_graph_from_path;
 pub use operators::Operation;
-pub use validator::{ContextProperties, GraphValidator, ValidationArtifacts};
 extern crate alloc;

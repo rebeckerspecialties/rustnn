@@ -15,19 +15,23 @@ use log::debug;
 
 use crate::GraphInfo;
 use crate::backend_selection::DeviceType;
-use crate::converters::{CoremlMlProgramConverter, GraphConverter};
+use crate::converters::CoremlMlProgramConverter;
+use crate::converters::coreml_state::carried_state_pairs;
 use crate::error::Error;
 use crate::executors::coreml::{
-    CompiledCoremlModel, CoremlByteInput, CoremlTensorBinding, CoremlTensorStorage, compile_model,
-    run_coreml_bytes, run_coreml_tensors,
+    BundleCacheRequest, CompiledCoremlModel, CoremlByteInput, CoremlState, CoremlTensorBinding,
+    CoremlTensorStorage, compile_model_cached, run_coreml_bytes, run_coreml_tensors,
 };
-use crate::graph::DataType;
+use crate::graph::{DataType, WeightsToHash};
 use crate::mlcontext::RustNNOptions;
 use crate::mlcontext::{
     MLBackendBuilder, MLBackendContext, MLBackendGraph, MLGraph, MLNamedTensors, MLTensor,
     MLTensorDescriptor,
 };
-use crate::mlcontextoptions::{BackendStatistics, CoremlOptions, CoremlTensorStatistics};
+use crate::mlcontextoptions::{
+    BackendStatistics, CoremlCompileRoute, CoremlFloat16Precision, CoremlOptions,
+    CoremlTensorStatistics,
+};
 use crate::operators::Operation;
 
 /// Number of bytes required to store a tensor described by `descriptor`.
@@ -67,11 +71,26 @@ pub(crate) struct CoremlTensor {
 pub(crate) struct CoremlGraph {
     model: CompiledCoremlModel,
     output_backings_eligible: bool,
+    /// The `MLState` carrying the graph's state pairs between dispatches; `None` for a
+    /// stateless model.
+    state: Option<CoremlState>,
 }
 
 impl CoremlGraph {
     pub(crate) fn load_diagnostics(&self) -> &crate::executors::coreml::CoremlLoadDiagnostics {
         self.model.load_diagnostics()
+    }
+
+    /// Replace the carried state with a fresh zero-initialized one. No-op without states.
+    pub(crate) fn reset_state(&mut self) -> crate::error::Result<()> {
+        if self.state.is_some() {
+            self.state = Some(
+                self.model
+                    .new_state()
+                    .map_err(|e| Error::GraphDispatchError { source: e.into() })?,
+            );
+        }
+        Ok(())
     }
 }
 
@@ -85,17 +104,14 @@ impl fmt::Debug for CoremlGraph {
 
 pub(crate) struct CoremlBuilder {
     device_type: DeviceType,
-    packed_weight_expansion_bytes: Option<u64>,
+    options: CoremlOptions,
 }
 
 impl fmt::Debug for CoremlBuilder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CoremlBuilder")
             .field("device_type", &self.device_type)
-            .field(
-                "packed_weight_expansion_bytes",
-                &self.packed_weight_expansion_bytes,
-            )
+            .field("options", &self.options)
             .finish()
     }
 }
@@ -103,10 +119,18 @@ impl fmt::Debug for CoremlBuilder {
 impl<'context, 'builder> MLBackendBuilder<'context, 'builder> for CoremlBuilder {
     fn build(&mut self, graph_info: GraphInfo) -> crate::error::Result<MLGraph<'context>> {
         let output_backings_eligible = supports_output_backings(&graph_info);
-        let mut converted = CoremlMlProgramConverter
-            .convert(&graph_info)
+        let float16_precision = self.options.float16_precision;
+        let compile_route = self.options.compile_route;
+        let pairs = carried_state_pairs(&graph_info, &self.options)
             .map_err(|e| Error::GraphBuildError { source: e.into() })?;
-        if let Some(cap) = self.packed_weight_expansion_bytes {
+        let carried: Vec<(String, String)> = pairs
+            .iter()
+            .map(|pair| (pair.input_name(&graph_info), pair.output_name(&graph_info)))
+            .collect();
+        let mut converted = CoremlMlProgramConverter
+            .convert_with_carried_state(&graph_info, float16_precision, &pairs)
+            .map_err(|e| Error::GraphBuildError { source: e.into() })?;
+        if let Some(cap) = self.options.packed_weight_expansion_bytes {
             if !cfg!(target_os = "watchos") {
                 return Err(Error::GraphBuildError {
                     source: crate::error::GraphError::ConversionFailed {
@@ -122,20 +146,90 @@ impl<'context, 'builder> MLBackendBuilder<'context, 'builder> for CoremlBuilder 
                 .map_err(|e| Error::GraphBuildError { source: e.into() })?;
             debug!("CoreML bounded packed-weight scheduling: {changes:?}");
         }
-        let model = compile_model(
+        // Native float16 keeps the in-memory default with its reproduced URL cases.
+        // Exact float16 was qualified through URL compilation: in memory, its widened
+        // float16 subtraction loses NaN classes under a CPU and Neural Engine request,
+        // and the A12 GPU flushes float16 subnormals when it widens a constant.
+        // Data-free programs of proven constant copies stay in memory, where BNNS does
+        // not crash on them. An input-free program with no float16 operand has nothing
+        // for the exact lowering to change, and the URL compiler evaluates such a program
+        // itself, so it follows the Native rule: through the URL compiler, iOS and tvOS 26
+        // and 27 return 0 for WPT's data-free uint8 clamp that saturates to 255.
+        let use_asset = match float16_precision {
+            CoremlFloat16Precision::Exact
+                if !graph_info.input_operands.is_empty() || has_float16_operand(&graph_info) =>
+            {
+                CoremlMlProgramConverter::constant_copy_asset_eligible(&graph_info, &converted.data)
+            }
+            _ => supports_in_memory_asset(&graph_info),
+        };
+        // The exporter loads from a URL too, so it needs the same proof under either lowering.
+        let constant_copy_program = compile_route != CoremlCompileRoute::Native
+            && CoremlMlProgramConverter::constant_copy_asset_eligible(&graph_info, &converted.data);
+        // The compiled-bundle cache keeps the `.mlmodelc` of the URL route, so with the
+        // cache enabled a program that would load in memory compiles from a URL instead.
+        // Two classes keep the route chosen above, and with it their values: input-free
+        // programs (the constant-copy and uint8 clamp cases above), and float16 graphs
+        // under the native lowering, where URL compilation is known to differ from the
+        // in-memory result (WPT float16 l2Pool2d with layout=nhwc returns inf). Either is
+        // cached only when its own route is already a URL route, which the Rust export
+        // route is for everything except the constant-copy programs.
+        let cache_moves_route = self.options.compiled_bundle_cache.is_some()
+            && !graph_info.input_operands.is_empty()
+            && !(float16_precision == CoremlFloat16Precision::Native
+                && has_float16_operand(&graph_info));
+        let use_asset = use_asset && !cache_moves_route;
+        // Core ML's in-memory asset cannot plan a stateful program ("Failed to build the
+        // model execution plan using in-memory model with error code: -14", macOS 27.3,
+        // for a two-operation recurrence as well as a language model); the URL compiler can.
+        let use_asset = use_asset && carried.is_empty();
+        let cache = self
+            .options
+            .compiled_bundle_cache
+            .as_deref()
+            .map(|directory| BundleCacheRequest {
+                directory,
+                graph_hash: graph_info.hash_identifier("coreml", WeightsToHash::All),
+                float16_precision,
+                carried_state: &carried,
+            });
+        let mut model = compile_model_cached(
             converted.data,
             converted.weights_data,
             self.device_type,
-            supports_in_memory_asset(&graph_info),
+            use_asset,
+            constant_copy_program,
+            compile_route,
+            cache,
         )
         .map_err(|e| Error::GraphBuildError { source: e.into() })?;
-        MLGraph::new(
-            MLBackendGraph::CoremlModel(CoremlGraph {
+        // Every carried pair starts as zeros inside the model; `MLGraph::rustnn_reset_state`
+        // recreates the state.
+        let state = if carried.is_empty() {
+            None
+        } else {
+            Some(
+                model
+                    .new_state()
+                    .map_err(|e| Error::GraphBuildError { source: e.into() })?,
+            )
+        };
+        model.record_carried_state_pairs(carried.clone());
+        let mut graph = MLGraph::new(
+            MLBackendGraph::CoremlModel(Box::new(CoremlGraph {
                 model,
                 output_backings_eligible,
-            }),
+                state,
+            })),
             &graph_info,
-        )
+        )?;
+        // The pairs leave the dispatch contract: the model neither reads them as inputs nor
+        // returns them as outputs.
+        for (input, output) in &carried {
+            graph.input_descriptors.remove(input);
+            graph.output_descriptors.remove(output);
+        }
+        Ok(graph)
     }
 }
 
@@ -149,6 +243,15 @@ fn supports_output_backings(graph: &GraphInfo) -> bool {
             .iter()
             .all(|dimension| matches!(dimension, crate::graph::Dimension::Static(_)))
     })
+}
+
+/// The exact float16 lowering differs from the native one only where a float16 operand
+/// exists.
+fn has_float16_operand(graph: &GraphInfo) -> bool {
+    graph
+        .operands
+        .iter()
+        .any(|operand| operand.descriptor.data_type == DataType::Float16)
 }
 
 /// CoreML's in-memory model compiler does not currently behave identically to
@@ -167,6 +270,15 @@ fn supports_in_memory_asset(graph: &GraphInfo) -> bool {
         Operation::Neg { input, .. } => graph
             .operand(*input)
             .is_some_and(|operand| operand.descriptor.data_type == DataType::Int32),
+        // The in-memory compiler produces different convTranspose2d results for
+        // some padding/outputPadding combinations and quantized convTranspose2d
+        // (WPT conv_transpose2d and qdq_subgraph); URL compilation matches WebNN.
+        Operation::ConvTranspose2d { .. } => true,
+        // Zero-epsilon instanceNormalization of tiny-variance inputs loses its
+        // epsilon on the in-memory route (WPT instance-normalization-zero-epsilon).
+        Operation::InstanceNormalization { options, .. } => options
+            .as_ref()
+            .is_some_and(|options| options.epsilon == 0.0),
         // Integer triangular subtraction is exact through URL compilation;
         // the memory path loses low bits of retained int32 values beyond 2^24.
         Operation::Triangular { input, options, .. } => {
@@ -268,6 +380,7 @@ impl CoremlContext {
             &native_inputs,
             &native_outputs,
             self.options.output_backings && coreml_graph.output_backings_eligible,
+            coreml_graph.state.as_ref(),
             &mut self.statistics,
         )
         .map_err(|e| Error::GraphDispatchError { source: e.into() })
@@ -290,21 +403,18 @@ impl<'context> MLBackendContext<'context> for CoremlContext {
     {
         Ok(Box::new(CoremlBuilder {
             device_type: self.device_type,
-            packed_weight_expansion_bytes: self.options.packed_weight_expansion_bytes,
+            options: self.options.clone(),
         }))
     }
 
     fn create_tensor(&mut self, descriptor: &MLTensorDescriptor) -> crate::error::Result<MLTensor> {
         let n = tensor_byte_len(descriptor);
-        let storage = CoremlTensorStorage::new(
-            descriptor.data_type().into(),
-            n,
-            self.options.reuse_tensor_storage,
-        )
-        .map_err(|e| Error::TensorCreationError {
-            source: e.into(),
-            descriptor: descriptor.clone(),
-        })?;
+        let storage =
+            CoremlTensorStorage::new(descriptor.data_type(), n, self.options.reuse_tensor_storage)
+                .map_err(|e| Error::TensorCreationError {
+                    source: e.into(),
+                    descriptor: descriptor.clone(),
+                })?;
         self.statistics.native_allocations += u64::from(storage.is_native());
         self.tensors.push(CoremlTensor { storage });
         Ok(MLTensor {
@@ -373,6 +483,14 @@ impl<'context> MLBackendContext<'context> for CoremlContext {
     ) -> crate::error::Result<()> {
         // Gather raw-byte inputs keyed by feature name, then run; the borrow of
         // `self.tensors` is released before we write outputs back.
+        let proven_copy_outputs = graph
+            .backend
+            .as_coreml_model()
+            .ok_or_else(|| Error::GraphDispatchError {
+                source: "MLGraph is not a CoreML model graph".into(),
+            })?
+            .model
+            .proven_copy_output_count();
         let out_bytes = if self.options.reuse_tensor_storage {
             self.dispatch_native(graph, inputs, outputs)?
         } else {
@@ -453,9 +571,13 @@ impl<'context> MLBackendContext<'context> for CoremlContext {
                 .values()
                 .map(|i| i.data.len() as u64)
                 .sum::<u64>();
-            let result =
-                run_coreml_bytes(&coreml_graph.model, &byte_inputs, &graph.output_descriptors)
-                    .map_err(|e| Error::GraphDispatchError { source: e.into() })?;
+            let result = run_coreml_bytes(
+                &coreml_graph.model,
+                &byte_inputs,
+                &graph.output_descriptors,
+                coreml_graph.state.as_ref(),
+            )
+            .map_err(|e| Error::GraphDispatchError { source: e.into() })?;
             self.statistics.output_copy_bytes +=
                 result.values().map(|b| b.len() as u64).sum::<u64>();
             result
@@ -492,6 +614,9 @@ impl<'context> MLBackendContext<'context> for CoremlContext {
                 .write(effective)
                 .map_err(|e| Error::GraphDispatchError { source: e.into() })?;
         }
+        // Count logical copies only after the whole dispatch succeeds, in all
+        // storage modes. An arithmetic-derived alias is not a proven source copy.
+        self.statistics.proven_copy_outputs += proven_copy_outputs;
         Ok(())
     }
 
@@ -600,9 +725,18 @@ mod test {
     /// Build a context backed by CoreML. Returns `None` (test skipped) if no
     /// accelerated backend is available on this machine.
     fn coreml_context<'a>() -> Option<MLContext<'a>> {
+        coreml_context_with(crate::mlcontext::CoremlFloat16Precision::Native)
+    }
+
+    fn coreml_context_with<'a>(
+        precision: crate::mlcontext::CoremlFloat16Precision,
+    ) -> Option<MLContext<'a>> {
+        let mut options = crate::mlcontext::RustNNOptions::default();
+        options.coreml.float16_precision = precision;
         let context = MLContext::create(
             &MLContextOptions::new(MLPowerPreference::Default, true)
-                .with_rustnn_backend_hint(Backend::Coreml),
+                .with_rustnn_backend_hint(Backend::Coreml)
+                .with_rustnn_options(options),
         );
         match context {
             Ok(ctx) => Some(ctx),
@@ -612,10 +746,161 @@ mod test {
     }
 
     #[test]
-    fn coreml_graph_and_compiled_model_are_send() {
-        fn assert_send<T: Send>() {}
-        assert_send::<super::CoremlGraph>();
-        assert_send::<crate::executors::coreml::CompiledCoremlModel>();
+    fn compile_route_follows_the_float16_lowering() {
+        use crate::executors::coreml::CoremlLoadRoute;
+        use crate::mlcontext::{CoremlFloat16Precision, LoadDiagnostics};
+        for precision in [
+            CoremlFloat16Precision::Native,
+            CoremlFloat16Precision::Exact,
+        ] {
+            for dtype in [
+                MLOperandDataType::Float16,
+                MLOperandDataType::Float32,
+                MLOperandDataType::Int32,
+            ] {
+                let Some(mut context) = coreml_context_with(precision) else {
+                    return;
+                };
+                let mut builder = MLGraphBuilder::new(&mut context).unwrap();
+                let input = builder
+                    .input("input", &MLOperandDescriptor::new(dtype, vec![11]))
+                    .unwrap();
+                let output = builder.relu(input).unwrap();
+                let graph = builder
+                    .build(&MLNamedOperands::from([("result", output)]))
+                    .unwrap();
+                let Some(LoadDiagnostics::Coreml(diagnostic)) = graph.rustnn_load_diagnostics()
+                else {
+                    panic!("missing CoreML load diagnostics")
+                };
+                let expected = if precision == CoremlFloat16Precision::Exact {
+                    CoremlLoadRoute::CompiledUrl
+                } else {
+                    CoremlLoadRoute::InMemoryAsset
+                };
+                assert_eq!(diagnostic.route, expected, "{precision:?} {dtype:?}");
+            }
+        }
+    }
+
+    /// Input-free programs keep the exact lowering's URL route only for float16 work. WPT
+    /// mlNumber "cast float to integer overflows" (a uint8 constant clamped with minValue
+    /// 1000) returns 0 through the URL compiler on iOS and tvOS 26 and 27, and 255 in memory;
+    /// a float16 constant widened to float32 loses its subnormals in memory on the A12 GPU.
+    #[test]
+    fn input_free_exact_programs_keep_the_url_route_only_for_float16_work() {
+        use crate::executors::coreml::CoremlLoadRoute;
+        use crate::mlcontext::CoremlFloat16Precision;
+        use crate::operator_options::MLClampOptions;
+        for precision in [
+            CoremlFloat16Precision::Native,
+            CoremlFloat16Precision::Exact,
+        ] {
+            let Some(mut context) = coreml_context_with(precision) else {
+                return;
+            };
+            {
+                let mut builder = MLGraphBuilder::new(&mut context).unwrap();
+                let constant = builder
+                    .constant_from_bytes(
+                        &MLOperandDescriptor::new(MLOperandDataType::Uint8, vec![4]),
+                        vec![255, 127, 5, 0],
+                    )
+                    .unwrap();
+                let output = builder
+                    .clamp_with_options(
+                        constant,
+                        MLClampOptions {
+                            min_value: Some(serde_json::json!(1000)),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                let graph = builder
+                    .build(&MLNamedOperands::from([("result", output)]))
+                    .unwrap();
+                assert_eq!(
+                    load_route(&graph),
+                    CoremlLoadRoute::InMemoryAsset,
+                    "{precision:?} uint8 clamp"
+                );
+            }
+            let mut builder = MLGraphBuilder::new(&mut context).unwrap();
+            let half = builder
+                .constant_from_bytes(
+                    &MLOperandDescriptor::new(MLOperandDataType::Float16, vec![4]),
+                    [0x03ff_u16, 0x0001, 0x3c00, 0x8001]
+                        .into_iter()
+                        .flat_map(u16::to_le_bytes)
+                        .collect(),
+                )
+                .unwrap();
+            let wide = builder.cast(half, MLOperandDataType::Float32).unwrap();
+            let graph = builder
+                .build(&MLNamedOperands::from([("result", wide)]))
+                .unwrap();
+            let expected = if precision == CoremlFloat16Precision::Exact {
+                CoremlLoadRoute::CompiledUrl
+            } else {
+                CoremlLoadRoute::InMemoryAsset
+            };
+            assert_eq!(
+                load_route(&graph),
+                expected,
+                "{precision:?} float16 widening"
+            );
+        }
+    }
+
+    #[test]
+    fn url_compilation_is_limited_to_reproduced_route_differences() {
+        use crate::graph::{
+            DataType, GraphInfo, Operand, OperandDescriptor, OperandKind, to_dimension_vector,
+        };
+        use crate::operator_options::{MLConvTranspose2dOptions, MLInstanceNormalizationOptions};
+        use crate::operators::Operation;
+        let operand = |shape: &[u32]| Operand {
+            kind: OperandKind::Input,
+            name: Some("input".into()),
+            descriptor: OperandDescriptor {
+                data_type: DataType::Float32,
+                shape: to_dimension_vector(shape),
+                pending_permutation: vec![],
+            },
+        };
+        let graph = |operation| GraphInfo {
+            operands: vec![operand(&[1, 2, 2, 2]), operand(&[1, 2, 2, 2])],
+            operations: vec![operation],
+            ..Default::default()
+        };
+        for (epsilon, url) in [(0.0, true), (1e-5, false)] {
+            let instance = graph(Operation::InstanceNormalization {
+                input: 0,
+                options: Some(MLInstanceNormalizationOptions {
+                    epsilon,
+                    ..Default::default()
+                }),
+                outputs: vec![1],
+            });
+            assert_eq!(
+                super::supports_in_memory_asset(&instance),
+                !url,
+                "{epsilon}"
+            );
+        }
+        let transpose = graph(Operation::ConvTranspose2d {
+            input: 0,
+            filter: 1,
+            options: Some(MLConvTranspose2dOptions::default()),
+            outputs: vec![2],
+        });
+        assert!(!super::supports_in_memory_asset(&transpose));
+        let relu = graph(Operation::Relu {
+            input: 0,
+            options: None,
+            outputs: vec![1],
+        });
+        assert!(super::supports_in_memory_asset(&relu));
     }
 
     #[test]
@@ -660,6 +945,13 @@ mod test {
                 }
             }
         }
+    }
+
+    #[test]
+    fn coreml_graph_and_compiled_model_are_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<super::CoremlGraph>();
+        assert_send::<crate::executors::coreml::CompiledCoremlModel>();
     }
 
     #[test]
@@ -919,7 +1211,7 @@ mod test {
 
     #[test]
     fn coreml_relu_add_f32() {
-        let _ = pretty_env_logger::try_init();
+        crate::instrumentation::test_support::init_subscriber();
         let Some(mut context) = coreml_context() else {
             return;
         };
@@ -971,38 +1263,32 @@ mod test {
 
     #[test]
     fn coreml_in_memory_model_dispatch_and_drop_on_another_thread() {
-        let _ = pretty_env_logger::try_init();
+        crate::instrumentation::test_support::init_subscriber();
         let Some(mut context) = coreml_context() else {
             return;
         };
 
         let desc = MLOperandDescriptor::new(MLOperandDataType::Float32, [4].to_vec());
+        let expected = [11.0f32, 22., 33., 44.];
         let mut graph = {
             let mut builder = MLGraphBuilder::new(&mut context).unwrap();
-            let a = builder.input("a", &desc).unwrap();
-            let b = builder.input("b", &desc).unwrap();
-            let out = builder.add(a, b).unwrap();
+            // Only proven constant copies use the asset route after typed
+            // arithmetic boundaries move to URL compilation. This also moves
+            // the retained constant owner and feature bindings across threads.
+            let constant = builder
+                .constant_from_bytes(&desc, bytemuck::cast_slice(&expected).to_vec())
+                .unwrap();
+            let out = builder.identity(constant).unwrap();
             let mut outputs = MLNamedOperands::new();
             outputs.insert("out", out);
             builder.build(&outputs).unwrap()
         };
-        assert_eq!(
-            load_route(&graph),
-            if cfg!(feature = "coreml-export") {
-                CoremlLoadRoute::RustExport
-            } else {
-                CoremlLoadRoute::InMemoryAsset
-            }
-        );
+        assert_eq!(load_route(&graph), CoremlLoadRoute::InMemoryAsset);
 
         let mut io_desc = MLTensorDescriptor::from_operand_descriptor(&desc);
         io_desc.set_writable(true);
         io_desc.set_readable(true);
-        let a = context.create_tensor(&io_desc).unwrap();
-        let b = context.create_tensor(&io_desc).unwrap();
         let out = context.create_tensor(&io_desc).unwrap();
-        context.write_tensor(&a, &[1.0f32, 2., 3., 4.]).unwrap();
-        context.write_tensor(&b, &[10.0f32, 20., 30., 40.]).unwrap();
 
         // Moving the context, graph and tensors into the closure only compiles
         // while they are `Send`; the model is released on this thread.
@@ -1010,7 +1296,7 @@ mod test {
             context
                 .dispatch(
                     &mut graph,
-                    &MLNamedTensors::from([("a", &a), ("b", &b)]),
+                    &MLNamedTensors::new(),
                     &MLNamedTensors::from([("out", &out)]),
                 )
                 .unwrap();
@@ -1020,14 +1306,15 @@ mod test {
         })
         .join()
         .unwrap();
-        assert_eq!(result, [11.0f32, 22., 33., 44.]);
+        assert_eq!(result, expected);
     }
 
     /// Same lifecycle for the compiled-URL route (int32 neg selects it),
     /// including the temporary `.mlmodelc` cleanup on the receiving thread.
     #[test]
+    #[cfg(not(feature = "trtx-runtime"))]
     fn coreml_url_model_dispatch_and_drop_on_another_thread() {
-        let _ = pretty_env_logger::try_init();
+        crate::instrumentation::test_support::init_subscriber();
         let Some(mut context) = coreml_context() else {
             return;
         };
@@ -1041,14 +1328,7 @@ mod test {
             outputs.insert("out", out);
             builder.build(&outputs).unwrap()
         };
-        assert_eq!(
-            load_route(&graph),
-            if cfg!(feature = "coreml-export") {
-                CoremlLoadRoute::RustExport
-            } else {
-                CoremlLoadRoute::CompiledUrl
-            }
-        );
+        assert_eq!(load_route(&graph), CoremlLoadRoute::CompiledUrl);
 
         let mut io_desc = MLTensorDescriptor::from_operand_descriptor(&desc);
         io_desc.set_writable(true);
@@ -1076,7 +1356,7 @@ mod test {
 
     #[test]
     fn coreml_not_equal_uint8_promotes_inputs_and_executes() {
-        let _ = pretty_env_logger::try_init();
+        crate::instrumentation::test_support::init_subscriber();
         let Some(mut context) = coreml_context() else {
             return;
         };
@@ -1114,7 +1394,7 @@ mod test {
 
     #[test]
     fn coreml_add_int32_byte_path() {
-        let _ = pretty_env_logger::try_init();
+        crate::instrumentation::test_support::init_subscriber();
         let Some(mut context) = coreml_context() else {
             return;
         };
@@ -1173,7 +1453,7 @@ mod test {
     /// the freed memory happened to survive long enough to read.
     #[test]
     fn coreml_repeated_dispatch_provider_lifetime() {
-        let _ = pretty_env_logger::try_init();
+        crate::instrumentation::test_support::init_subscriber();
 
         let desc = MLOperandDescriptor::new(MLOperandDataType::Float32, [4].to_vec());
         for _ in 0..5 {
@@ -1212,5 +1492,427 @@ mod test {
             context.read_tensor(&out, &mut result).unwrap();
             assert_eq!(result, &[11.0f32, 22., 33., 44.]);
         }
+    }
+}
+
+#[cfg(test)]
+mod carried_state_tests {
+    use crate::backend_selection::Backend;
+    use crate::executors::coreml::{CacheOutcome, CoremlLoadRoute};
+    use crate::mlcontext::{
+        LoadDiagnostics, MLContext, MLContextOptions, MLGraph, MLNamedOperands, MLNamedTensors,
+        MLOperandDescriptor, MLPowerPreference, MLTensor, MLTensorDescriptor, RustNNOptions,
+    };
+    use crate::mlcontextoptions::CoremlOptions;
+    use crate::mlgraphbuilder::MLGraphBuilder;
+    use crate::operator_enums::MLOperandDataType;
+
+    const STEPS: usize = 3;
+    const X: [f32; 4] = [1.0, 2.0, 3.0, 4.0];
+
+    fn coreml_context<'a>(coreml: CoremlOptions) -> Option<MLContext<'a>> {
+        let options = RustNNOptions {
+            coreml,
+            ..Default::default()
+        };
+        let context = MLContext::create(
+            &MLContextOptions::new(MLPowerPreference::Default, true)
+                .with_rustnn_backend_hint(Backend::Coreml)
+                .with_rustnn_options(options),
+        );
+        match context {
+            Ok(ctx) => Some(ctx),
+            Err(crate::error::Error::NoBackendAvailableForBackendHint { .. }) => None,
+            Err(e) => panic!("unexpected context creation error: {e:?}"),
+        }
+    }
+
+    fn descriptor() -> MLOperandDescriptor {
+        MLOperandDescriptor::new(MLOperandDataType::Float32, vec![1, 4])
+    }
+
+    /// `next_state_0 = state_0 + x`; `y = next_state_0 + x`.
+    fn build<'c>(context: &mut MLContext<'c>) -> MLGraph<'c> {
+        let mut builder = MLGraphBuilder::new(context).unwrap();
+        let x = builder.input("x", &descriptor()).unwrap();
+        let state = builder.input("state_0", &descriptor()).unwrap();
+        let next_state = builder.add(state, x).unwrap();
+        let y = builder.add(next_state, x).unwrap();
+        let mut outputs = MLNamedOperands::new();
+        outputs.insert("next_state_0", next_state);
+        outputs.insert("y", y);
+        builder.build(&outputs).unwrap()
+    }
+
+    fn tensor(context: &mut MLContext<'_>) -> MLTensor {
+        let mut io = MLTensorDescriptor::from_operand_descriptor(&descriptor());
+        io.set_writable(true);
+        io.set_readable(true);
+        context.create_tensor(&io).unwrap()
+    }
+
+    /// Three steps with the state carried by the caller through a host round trip.
+    fn stateless_outputs(reuse_tensor_storage: bool) -> Option<Vec<[f32; 4]>> {
+        let mut context = coreml_context(CoremlOptions {
+            reuse_tensor_storage,
+            ..Default::default()
+        })?;
+        let mut graph = build(&mut context);
+        assert!(graph.input_descriptors.contains_key("state_0"));
+        assert!(graph.output_descriptors.contains_key("next_state_0"));
+        let (x, state, next_state, y) = (
+            tensor(&mut context),
+            tensor(&mut context),
+            tensor(&mut context),
+            tensor(&mut context),
+        );
+        context.write_tensor(&x, &X).unwrap();
+        context.write_tensor(&state, &[0.0f32; 4]).unwrap();
+        let mut ys = Vec::new();
+        for _ in 0..STEPS {
+            let mut inputs = MLNamedTensors::new();
+            inputs.insert("x", &x);
+            inputs.insert("state_0", &state);
+            let mut outputs = MLNamedTensors::new();
+            outputs.insert("next_state_0", &next_state);
+            outputs.insert("y", &y);
+            context.dispatch(&mut graph, &inputs, &outputs).unwrap();
+            let mut carried = [0.0f32; 4];
+            context.read_tensor(&next_state, &mut carried).unwrap();
+            context.write_tensor(&state, &carried).unwrap();
+            let mut out = [0.0f32; 4];
+            context.read_tensor(&y, &mut out).unwrap();
+            ys.push(out);
+        }
+        Some(ys)
+    }
+
+    fn stateful_step(
+        context: &mut MLContext<'_>,
+        graph: &mut MLGraph<'_>,
+        x: &MLTensor,
+        y: &MLTensor,
+    ) -> [f32; 4] {
+        let mut inputs = MLNamedTensors::new();
+        inputs.insert("x", x);
+        let mut outputs = MLNamedTensors::new();
+        outputs.insert("y", y);
+        context.dispatch(graph, &inputs, &outputs).unwrap();
+        let mut out = [0.0f32; 4];
+        context.read_tensor(y, &mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn carried_state_matches_the_host_round_trip_and_resets() {
+        crate::instrumentation::test_support::init_subscriber();
+        let expected = [
+            [2.0, 4.0, 6.0, 8.0],
+            [3.0, 6.0, 9.0, 12.0],
+            [4.0, 8.0, 12.0, 16.0],
+        ];
+        for reuse_tensor_storage in [false, true] {
+            let Some(stateless) = stateless_outputs(reuse_tensor_storage) else {
+                return;
+            };
+            assert_eq!(stateless, expected);
+
+            let explicit = CoremlOptions {
+                reuse_tensor_storage,
+                carried_state_pairs: vec![("state_0".into(), "next_state_0".into())],
+                ..Default::default()
+            };
+            #[allow(unused_mut)]
+            let mut variants = vec![
+                (explicit.clone(), CoremlLoadRoute::CompiledUrl),
+                (
+                    CoremlOptions {
+                        reuse_tensor_storage,
+                        carry_state_automatically: true,
+                        ..Default::default()
+                    },
+                    CoremlLoadRoute::CompiledUrl,
+                ),
+            ];
+            // The pure-Rust exporter writes the same stateful program.
+            #[cfg(feature = "coreml-export")]
+            variants.push((
+                CoremlOptions {
+                    compile_route: crate::mlcontextoptions::CoremlCompileRoute::RustExport,
+                    ..explicit
+                },
+                CoremlLoadRoute::RustExport,
+            ));
+            for (coreml, route) in variants {
+                let mut context = coreml_context(coreml).unwrap();
+                let mut graph = build(&mut context);
+                // The pair leaves the dispatch contract and is reported by the diagnostics.
+                assert_eq!(graph.input_descriptors.keys().collect::<Vec<_>>(), ["x"]);
+                assert_eq!(graph.output_descriptors.keys().collect::<Vec<_>>(), ["y"]);
+                let Some(LoadDiagnostics::Coreml(diagnostics)) = graph.rustnn_load_diagnostics()
+                else {
+                    panic!("CoreML load diagnostics");
+                };
+                // A stateful program never takes the in-memory asset.
+                assert_eq!(diagnostics.route, route);
+                assert!(diagnostics.failures.is_empty(), "{diagnostics:?}");
+                assert_eq!(
+                    diagnostics.carried_state_pairs,
+                    [("state_0".to_string(), "next_state_0".to_string())]
+                );
+
+                let (x, y, state) = (
+                    tensor(&mut context),
+                    tensor(&mut context),
+                    tensor(&mut context),
+                );
+                context.write_tensor(&x, &X).unwrap();
+                let stateful: Vec<[f32; 4]> = (0..STEPS)
+                    .map(|_| stateful_step(&mut context, &mut graph, &x, &y))
+                    .collect();
+                assert_eq!(stateful, stateless, "reuse={reuse_tensor_storage}");
+
+                // Binding the carried pair is an error: the model has no such features.
+                let mut inputs = MLNamedTensors::new();
+                inputs.insert("x", &x);
+                inputs.insert("state_0", &state);
+                let mut outputs = MLNamedTensors::new();
+                outputs.insert("y", &y);
+                assert!(context.dispatch(&mut graph, &inputs, &outputs).is_err());
+
+                // A reset starts again from zeros; without a reset the state keeps growing.
+                assert_eq!(
+                    stateful_step(&mut context, &mut graph, &x, &y),
+                    [5.0, 10.0, 15.0, 20.0]
+                );
+                graph.rustnn_reset_state().unwrap();
+                assert_eq!(stateful_step(&mut context, &mut graph, &x, &y), expected[0]);
+            }
+        }
+    }
+
+    /// The cached bundle of a stateful graph is its own entry and carries state on a hit.
+    #[test]
+    fn stateful_graphs_use_the_compiled_bundle_cache() {
+        let directory = tempfile::tempdir().unwrap();
+        let cached = |pairs: Vec<(String, String)>| CoremlOptions {
+            carried_state_pairs: pairs,
+            compiled_bundle_cache: Some(directory.path().to_path_buf()),
+            ..Default::default()
+        };
+        let pair = vec![("state_0".to_string(), "next_state_0".to_string())];
+        let outcome = |graph: &MLGraph<'_>| match graph.rustnn_load_diagnostics() {
+            Some(LoadDiagnostics::Coreml(diagnostics)) => diagnostics.cache,
+            _ => panic!("CoreML load diagnostics"),
+        };
+        for expected in [CacheOutcome::Miss, CacheOutcome::Hit] {
+            let Some(mut context) = coreml_context(cached(pair.clone())) else {
+                return;
+            };
+            let mut graph = build(&mut context);
+            assert_eq!(outcome(&graph), expected);
+            let (x, y) = (tensor(&mut context), tensor(&mut context));
+            context.write_tensor(&x, &X).unwrap();
+            assert_eq!(
+                stateful_step(&mut context, &mut graph, &x, &y),
+                [2.0, 4.0, 6.0, 8.0]
+            );
+            assert_eq!(
+                stateful_step(&mut context, &mut graph, &x, &y),
+                [3.0, 6.0, 9.0, 12.0]
+            );
+        }
+        // The same graph without pairs is another program and another entry.
+        let mut context = coreml_context(cached(Vec::new())).unwrap();
+        assert_eq!(outcome(&build(&mut context)), CacheOutcome::Miss);
+    }
+
+    /// `next_s = s (op) x`; `h = identity(next_s)`: the new state is also returned.
+    fn build_returned_state<'c>(context: &mut MLContext<'c>, op: &str) -> MLGraph<'c> {
+        let mut builder = MLGraphBuilder::new(context).unwrap();
+        let x = builder.input("x", &descriptor()).unwrap();
+        let s = builder.input("s", &descriptor()).unwrap();
+        let next = match op {
+            "add" => builder.add(s, x).unwrap(),
+            "sub" => builder.sub(s, x).unwrap(),
+            _ => {
+                let weights = MLOperandDescriptor::new(MLOperandDataType::Float32, vec![12, 4]);
+                let values = |scale: f32| -> Vec<f32> {
+                    (0..48).map(|i| ((i % 7) as f32 - 3.0) * scale).collect()
+                };
+                let weight = builder.constant_from_vec(&weights, values(0.125)).unwrap();
+                let recurrent = builder.constant_from_vec(&weights, values(0.0625)).unwrap();
+                builder
+                    .gru_cell_with_options(x, weight, recurrent, s, 4, Default::default())
+                    .unwrap()
+            }
+        };
+        let h = builder.identity(next).unwrap();
+        let mut outputs = MLNamedOperands::new();
+        outputs.insert("next_s", next);
+        outputs.insert("h", h);
+        builder.build(&outputs).unwrap()
+    }
+
+    /// A float32 state that is also a model output. Core ML returns zeros for the `add`
+    /// form unless the stored copy is kept apart from the returned value.
+    #[test]
+    fn a_returned_state_matches_the_host_round_trip() {
+        for op in ["add", "sub", "gruCell"] {
+            let Some(mut context) = coreml_context(CoremlOptions::default()) else {
+                return;
+            };
+            let mut graph = build_returned_state(&mut context, op);
+            let (x, s, next_s, h) = (
+                tensor(&mut context),
+                tensor(&mut context),
+                tensor(&mut context),
+                tensor(&mut context),
+            );
+            context.write_tensor(&x, &X).unwrap();
+            context.write_tensor(&s, &[0.0f32; 4]).unwrap();
+            let mut expected = Vec::new();
+            for _ in 0..STEPS {
+                let inputs = MLNamedTensors::from([("x", &x), ("s", &s)]);
+                let outputs = MLNamedTensors::from([("next_s", &next_s), ("h", &h)]);
+                context.dispatch(&mut graph, &inputs, &outputs).unwrap();
+                let mut carried = [0.0f32; 4];
+                context.read_tensor(&next_s, &mut carried).unwrap();
+                context.write_tensor(&s, &carried).unwrap();
+                let mut out = [0.0f32; 4];
+                context.read_tensor(&h, &mut out).unwrap();
+                expected.push(out);
+            }
+            match op {
+                "add" => assert_eq!(expected[2], X.map(|value| 3.0 * value)),
+                "sub" => assert_eq!(expected[2], X.map(|value| -3.0 * value)),
+                // The hidden state moves on every step, so a zero output cannot pass.
+                _ => assert!(
+                    expected[2].iter().all(|value| *value != 0.0),
+                    "{expected:?}"
+                ),
+            }
+
+            for coreml in [
+                CoremlOptions {
+                    carried_state_pairs: vec![("s".into(), "next_s".into())],
+                    ..Default::default()
+                },
+                CoremlOptions {
+                    reuse_tensor_storage: true,
+                    carried_state_pairs: vec![("s".into(), "next_s".into())],
+                    ..Default::default()
+                },
+            ] {
+                let mut context = coreml_context(coreml).unwrap();
+                let mut graph = build_returned_state(&mut context, op);
+                assert_eq!(graph.output_descriptors.keys().collect::<Vec<_>>(), ["h"]);
+                let (x, h) = (tensor(&mut context), tensor(&mut context));
+                context.write_tensor(&x, &X).unwrap();
+                let actual: Vec<[f32; 4]> = (0..STEPS)
+                    .map(|_| {
+                        let inputs = MLNamedTensors::from([("x", &x)]);
+                        let outputs = MLNamedTensors::from([("h", &h)]);
+                        context.dispatch(&mut graph, &inputs, &outputs).unwrap();
+                        let mut out = [0.0f32; 4];
+                        context.read_tensor(&h, &mut out).unwrap();
+                        out
+                    })
+                    .collect();
+                // The carried value is rounded to float16 once per step; `add` and `sub`
+                // stay exact here, the gruCell state does not.
+                for (actual, expected) in actual.iter().flatten().zip(expected.iter().flatten()) {
+                    let tolerance = if op == "gruCell" { 1e-3 } else { 0.0 };
+                    assert!(
+                        (actual - expected).abs() <= tolerance,
+                        "{op}: {actual} vs {expected}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Pairs the model cannot hold are build errors that name the pair, and the automatic
+    /// mode leaves them alone.
+    #[test]
+    fn unusable_pairs_are_rejected_by_name_and_skipped_automatically() {
+        // `next_prev` is a plain copy of the input `x`; `y` is computed.
+        fn copy_graph<'c>(context: &mut MLContext<'c>) -> crate::error::Result<MLGraph<'c>> {
+            let mut builder = MLGraphBuilder::new(context).unwrap();
+            let x = builder.input("x", &descriptor()).unwrap();
+            let prev = builder.input("prev", &descriptor()).unwrap();
+            let next_prev = builder.identity(x).unwrap();
+            let y = builder.add(prev, x).unwrap();
+            let mut outputs = MLNamedOperands::new();
+            outputs.insert("next_prev", next_prev);
+            outputs.insert("y", y);
+            builder.build(&outputs)
+        }
+        // Every output of this graph has a conventional partner.
+        fn all_paired_graph<'c>(context: &mut MLContext<'c>) -> crate::error::Result<MLGraph<'c>> {
+            let mut builder = MLGraphBuilder::new(context).unwrap();
+            let x = builder.input("x", &descriptor()).unwrap();
+            let a = builder.input("a", &descriptor()).unwrap();
+            let b = builder.input("b", &descriptor()).unwrap();
+            let next_a = builder.add(a, x).unwrap();
+            let next_b = builder.add(b, next_a).unwrap();
+            let mut outputs = MLNamedOperands::new();
+            outputs.insert("next_a", next_a);
+            outputs.insert("next_b", next_b);
+            builder.build(&outputs)
+        }
+        let explicit = |pairs: &[(&str, &str)]| CoremlOptions {
+            carried_state_pairs: pairs
+                .iter()
+                .map(|(input, output)| (input.to_string(), output.to_string()))
+                .collect(),
+            ..Default::default()
+        };
+        let automatic = CoremlOptions {
+            carry_state_automatically: true,
+            ..Default::default()
+        };
+        let carried = |graph: &MLGraph<'_>| match graph.rustnn_load_diagnostics() {
+            Some(LoadDiagnostics::Coreml(diagnostics)) => diagnostics.carried_state_pairs,
+            _ => panic!("CoreML load diagnostics"),
+        };
+
+        let Some(mut context) = coreml_context(explicit(&[("prev", "next_prev")])) else {
+            return;
+        };
+        let error = copy_graph(&mut context).unwrap_err().to_string();
+        assert!(
+            error.contains("(prev, next_prev)") && error.contains("plain copy of graph input 'x'"),
+            "{error}"
+        );
+        let mut context = coreml_context(automatic.clone()).unwrap();
+        assert!(carried(&copy_graph(&mut context).unwrap()).is_empty());
+
+        let mut context = coreml_context(explicit(&[("a", "next_a"), ("b", "next_b")])).unwrap();
+        let error = all_paired_graph(&mut context).unwrap_err().to_string();
+        assert!(
+            error.contains("(b, next_b)") && error.contains("at least one output"),
+            "{error}"
+        );
+        let mut context = coreml_context(automatic).unwrap();
+        let graph = all_paired_graph(&mut context).unwrap();
+        assert_eq!(carried(&graph), [("a".to_string(), "next_a".to_string())]);
+        assert_eq!(
+            graph.output_descriptors.keys().collect::<Vec<_>>(),
+            ["next_b"]
+        );
+    }
+
+    #[test]
+    fn reset_state_is_a_no_op_for_stateless_graphs() {
+        let Some(mut context) = coreml_context(CoremlOptions::default()) else {
+            return;
+        };
+        let mut graph = build(&mut context);
+        graph.rustnn_reset_state().unwrap();
+        let Some(LoadDiagnostics::Coreml(diagnostics)) = graph.rustnn_load_diagnostics() else {
+            panic!("CoreML load diagnostics");
+        };
+        assert!(diagnostics.carried_state_pairs.is_empty());
     }
 }

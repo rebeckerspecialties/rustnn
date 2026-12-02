@@ -1,63 +1,103 @@
 //! Converters from [`GraphInfo`] to backend-specific model formats.
 //!
 //! Each backend in [`crate::backends`] converts the graph with the matching converter when
-//! a graph is built: ONNX protobuf ([`OnnxConverter`]), CoreML MLProgram
+//! a graph is built: ONNX protobuf (`OnnxConverter`), CoreML MLProgram
 //! ([`CoremlMlProgramConverter`]), a native TensorRT network (`TrtxConverter`), a TFLite
 //! flatbuffer (`LiteRtConverter`) or a CANN offline model (`CannConverter`). The
-//! [`ConverterRegistry`] exposes the same converters by format name for the CLI and for the
-//! legacy pipeline that pairs them with [`crate::executors`].
+//! [`ConverterRegistry`] exposes converters enabled by `<backend>-converter` features by
+//! format name. Runtime features include their matching converter.
 //!
 #![doc = include_str!("../../docs/development/converters.md")]
 
 use std::collections::HashMap;
+#[cfg(feature = "burn-cpu-converter")]
+mod burn;
+#[cfg(feature = "burn-cpu-converter")]
+pub use burn::BurnConverter;
 
 use crate::error::GraphError;
 use crate::graph::GraphInfo;
 
 /// Exact native blob compaction.
+#[cfg(feature = "coreml-converter")]
 pub mod coreml_assets;
-mod coreml_weight_storage;
-pub use coreml_weight_storage::CoremlWeightStorage;
+#[cfg(feature = "coreml-converter")]
+mod coreml_blockwise;
+#[cfg(feature = "coreml-converter")]
+mod coreml_constant_fold;
 /// Bounded pure-producer placement for explicit Watch source profiles.
+#[cfg(feature = "coreml-converter")]
 pub mod coreml_local_producers;
+#[cfg(feature = "coreml-converter")]
 mod coreml_mlprogram;
+#[cfg(feature = "coreml-converter")]
+pub(crate) mod coreml_names;
 /// Opt-in native Float32 corrections for target qualification.
+#[cfg(feature = "coreml-converter")]
 pub mod coreml_numerics;
 /// Explicit native MIL packed-weight scheduling; no host inference.
+#[cfg(feature = "coreml-converter")]
 pub mod coreml_packed;
 /// Static small-frontier child partitioning.
+#[cfg(feature = "coreml-converter")]
 pub mod coreml_partition;
 /// Experimental block-local projections and runtime-weight attention.
+#[cfg(feature = "coreml-converter")]
 pub mod coreml_projection;
-#[cfg(feature = "litert-runtime")]
+#[cfg(feature = "coreml-converter")]
+pub mod coreml_state;
+#[cfg(feature = "coreml-converter")]
+mod coreml_weight_storage;
+#[cfg(feature = "coreml-converter")]
+pub use coreml_weight_storage::CoremlWeightStorage;
+#[cfg(feature = "litert-converter")]
 pub mod litert;
+#[cfg(feature = "onnx-converter")]
 pub mod onnx;
+#[cfg(any(feature = "onnx-converter", feature = "trtx-converter"))]
 mod pool2d_shared;
-#[cfg(any(feature = "trtx-runtime-mock", feature = "trtx-runtime"))]
+#[cfg(feature = "trtx-converter")]
 mod trtx;
-#[cfg(any(feature = "trtx-runtime-mock", feature = "trtx-runtime"))]
+#[cfg(feature = "trtx-converter")]
 mod trtx_gru;
-#[cfg(any(feature = "trtx-runtime-mock", feature = "trtx-runtime"))]
+#[cfg(feature = "trtx-converter")]
 mod trtx_lstm;
-#[cfg(any(feature = "trtx-runtime-mock", feature = "trtx-runtime"))]
+#[cfg(feature = "trtx-converter")]
 mod trtx_rnn;
 /// Replays a graph through the browser WebNN API (`wasm32` only).
 #[cfg(feature = "webnn-runtime")]
 #[allow(missing_docs)]
 pub mod webnn;
+#[cfg(feature = "coreml-converter")]
 mod weight_file_builder;
 
+#[cfg(all(feature = "coreml-runtime", any(target_vendor = "apple", test)))]
+pub(crate) use coreml_mlprogram::CoremlConstantCopies;
+#[cfg(feature = "coreml-converter")]
 pub use coreml_mlprogram::CoremlMlProgramConverter;
-#[cfg(feature = "litert-runtime")]
+#[cfg(feature = "coreml-runtime")]
+pub(crate) use coreml_mlprogram::CoremlPassthrough;
+#[cfg(all(feature = "coreml-runtime", target_vendor = "apple"))]
+pub(crate) use coreml_mlprogram::{
+    INPUT_ALIASES_METADATA_KEY, OUTPUT_ALIASES_METADATA_KEY, OUTPUT_CONSTANT_COPIES_METADATA_KEY,
+    OUTPUT_PASSTHROUGHS_METADATA_KEY,
+};
+#[cfg(feature = "litert-converter")]
 pub use litert::LiteRtConverter;
+#[cfg(feature = "onnx-converter")]
 pub use onnx::OnnxConverter;
-#[cfg(any(feature = "trtx-runtime-mock", feature = "trtx-runtime"))]
+#[cfg(feature = "trtx-runtime")]
+pub(crate) use trtx::LOGGER as trtx_logger;
+#[cfg(feature = "trtx-converter")]
 pub use trtx::TrtxConverter;
+#[cfg(feature = "coreml-converter")]
 pub(crate) use weight_file_builder::WeightFileBuilder;
+#[cfg(all(feature = "coreml-runtime", any(target_vendor = "apple", test)))]
+pub(crate) use weight_file_builder::weight_ranges;
 
-#[cfg(any(feature = "cann-runtime", feature = "cann-runtime-mock"))]
+#[cfg(any(feature = "cann-converter", feature = "cann-runtime-mock"))]
 pub mod cann;
-#[cfg(any(feature = "cann-runtime", feature = "cann-runtime-mock"))]
+#[cfg(any(feature = "cann-converter", feature = "cann-runtime-mock"))]
 pub use cann::CannConverter;
 
 /// Filename (relative to the `.onnx` file directory) for ONNX external initializer data produced by the ONNX converter.
@@ -70,6 +110,7 @@ pub const ONNX_EXTERNAL_WEIGHTS_FILENAME: &str = "rustnn_external_weights.data";
 ///
 /// This is a shared helper used by all converters to ensure consistent
 /// operand naming across different backend formats.
+#[allow(dead_code)]
 pub(crate) fn operand_name(graph: &GraphInfo, id: u32) -> String {
     graph
         .operand(id)
@@ -90,12 +131,28 @@ pub struct ConvertedGraph {
     pub weights_data: Option<Vec<u8>>,
 }
 
+/// Summary of a `.mlmodelc` bundle written by [`ConvertedGraph::write_coreml_bundle`].
+#[cfg(feature = "coreml-export")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CoremlBundleStats {
+    /// Size of the MLProgram protobuf that was lowered to MIL text.
+    pub input_bytes: usize,
+    /// Bytes written to `model.mil`.
+    pub output_bytes: usize,
+    /// MIL operations in the program, including nested blocks.
+    pub operation_count: usize,
+    /// Constants in the program (inline and weight-file references).
+    pub const_count: usize,
+}
+
 impl ConvertedGraph {
     /// Schedule admitted packed CoreML matrix operands in bounded native tiles.
     ///
     /// This preserves external weight bytes and the original contraction width.
     /// The returned records identify rewritten products; an empty result does
     /// not imply a memory bound for the graph. See [`coreml_packed`] for admission.
+    #[cfg(feature = "coreml-converter")]
     pub fn bound_coreml_packed_matmuls(
         &mut self,
         max_expanded_bytes: u64,
@@ -119,29 +176,49 @@ impl ConvertedGraph {
         Ok(changes)
     }
 
-    /// Emit a CoreML compiled bundle locally using the Rust exporter.
+    /// Write this CoreML conversion as a runnable `.mlmodelc` bundle in pure Rust.
     ///
-    /// The source graph must already have been lowered by this process. This
-    /// writes external weight blobs directly without a second whole-file copy.
-    /// It invokes no Apple compiler, subprocess, network service or inference.
-    /// Loading the returned bundle remains a separate CoreML runtime operation.
+    /// Requires the `coreml-export` feature and a `format` of `"coreml"`. The bundle holds the
+    /// MIL program as source text (`model.mil`), the bundle metadata and, when
+    /// [`weights_data`](Self::weights_data) is `Some`, `weights/weights.bin`; Core ML compiles
+    /// the MIL for the device when the bundle is loaded with `MLModel(contentsOf:)`. This
+    /// invokes no Apple compiler, subprocess or network service, so it runs on any host,
+    /// including Linux CI, and produces a bundle that watchOS, App Extensions and App Clips
+    /// can load without `MLModel.compileModel`. `directory` is created if needed; existing
+    /// bundle files in it are replaced.
+    ///
+    /// Loading the bundle is a separate Core ML runtime operation; use
+    /// `CoremlOptions::compile_route` to make the CoreML backend take this route for graphs it
+    /// builds.
     #[cfg(feature = "coreml-export")]
     pub fn write_coreml_bundle(
         &self,
         directory: impl AsRef<std::path::Path>,
-    ) -> Result<(), GraphError> {
+    ) -> Result<CoremlBundleStats, GraphError> {
         if self.format != "coreml" {
             return Err(GraphError::ConversionFailed {
-                format: self.format.into(),
-                reason: "only CoreML conversions can be written as mlmodelc bundles".into(),
+                format: self.format.to_string(),
+                reason: "only CoreML conversions can be written as .mlmodelc bundles".to_string(),
             });
         }
-        mlmodelc_export::compile_to_dir(&self.data, self.weights_data.as_deref(), directory)
-            .map(|_| ())
-            .map_err(|error| GraphError::ConversionFailed {
-                format: "coreml".into(),
-                reason: format!("local bundle export failed: {error}"),
-            })
+        let stats = mlmodelc_export::compile_to_dir(
+            &self.data,
+            self.weights_data.as_deref(),
+            directory.as_ref(),
+        )
+        .map_err(|error| GraphError::ConversionFailed {
+            format: "coreml".to_string(),
+            reason: format!(
+                ".mlmodelc export to {} failed: {error}",
+                directory.as_ref().display()
+            ),
+        })?;
+        Ok(CoremlBundleStats {
+            input_bytes: stats.input_bytes,
+            output_bytes: stats.output_bytes,
+            operation_count: stats.operation_count,
+            const_count: stats.const_count,
+        })
     }
 }
 
@@ -153,7 +230,7 @@ pub trait GraphConverter {
     fn convert(&self, graph: &GraphInfo) -> Result<ConvertedGraph, GraphError>;
 }
 
-/// Converters by format name; used by the CLI `--convert` option and the legacy pipeline.
+/// Converters enabled in this build, indexed by format name.
 pub struct ConverterRegistry {
     converters: HashMap<&'static str, Box<dyn GraphConverter + Send + Sync>>,
 }
@@ -161,16 +238,21 @@ pub struct ConverterRegistry {
 impl ConverterRegistry {
     /// Registry with every converter compiled into this build.
     pub fn with_defaults() -> Self {
+        #[allow(unused_mut)]
         let mut registry = Self {
             converters: HashMap::new(),
         };
+        #[cfg(feature = "onnx-converter")]
         registry.register(Box::new(OnnxConverter));
+        #[cfg(feature = "burn-cpu-converter")]
+        registry.register(Box::new(BurnConverter));
+        #[cfg(feature = "coreml-converter")]
         registry.register(Box::new(CoremlMlProgramConverter));
-        #[cfg(any(feature = "trtx-runtime-mock", feature = "trtx-runtime"))]
+        #[cfg(feature = "trtx-converter")]
         registry.register(Box::new(TrtxConverter::new()));
-        #[cfg(feature = "litert-runtime")]
+        #[cfg(feature = "litert-converter")]
         registry.register(Box::new(LiteRtConverter::new()));
-        #[cfg(any(feature = "cann-runtime", feature = "cann-runtime-mock"))]
+        #[cfg(any(feature = "cann-converter", feature = "cann-runtime-mock"))]
         registry.register(Box::new(CannConverter));
         registry
     }
@@ -248,7 +330,6 @@ mod tests {
             output_operands: vec![],
             operations: vec![],
             constant_operand_ids_to_handles: Default::default(),
-            id_to_constant_tensor_operand_map: Default::default(),
             quantized: false,
         };
 
@@ -262,10 +343,46 @@ mod tests {
         let registry = ConverterRegistry::with_defaults();
         let formats = registry.available_formats();
 
-        // Should have at least ONNX and CoreML converters
+        #[cfg(feature = "onnx-converter")]
         assert!(formats.contains(&"onnx"));
-        assert!(formats.contains(&"coreml"));
-        assert!(formats.len() >= 2);
+        let expected = [
+            (cfg!(feature = "onnx-converter"), "onnx"),
+            (cfg!(feature = "coreml-converter"), "coreml"),
+            (cfg!(feature = "litert-converter"), "litert"),
+            (cfg!(feature = "trtx-converter"), "trtx"),
+            (
+                cfg!(any(
+                    feature = "cann-converter",
+                    feature = "cann-runtime-mock"
+                )),
+                "cann",
+            ),
+            (cfg!(feature = "burn-cpu-converter"), "burn"),
+        ];
+        for (enabled, format) in expected {
+            assert_eq!(formats.contains(&format), enabled, "{format}");
+        }
+    }
+
+    #[cfg(not(any(
+        feature = "onnx-runtime",
+        feature = "coreml-runtime",
+        feature = "litert-runtime",
+        feature = "trtx-runtime",
+        feature = "cann-runtime",
+        feature = "cann-runtime-mock",
+        feature = "burn-cpu-runtime",
+        feature = "webnn-runtime",
+    )))]
+    #[test]
+    fn converters_do_not_enable_execution() {
+        use crate::mlcontext::{MLContext, MLContextOptions, MLPowerPreference};
+
+        let options = MLContextOptions::new(MLPowerPreference::Default, false);
+        assert!(matches!(
+            MLContext::create(&options),
+            Err(crate::error::Error::NoBackendAvailable { .. })
+        ));
     }
 
     #[test]
@@ -288,7 +405,6 @@ mod tests {
             output_operands: vec![],
             operations: vec![],
             constant_operand_ids_to_handles: Default::default(),
-            id_to_constant_tensor_operand_map: Default::default(),
             quantized: false,
         };
 
@@ -301,7 +417,7 @@ mod tests {
                 available,
             } => {
                 assert_eq!(requested, "unknown_format");
-                assert!(!available.is_empty());
+                assert_eq!(available, registry.available_formats());
             }
             _ => panic!("Expected UnknownConverter error"),
         }
@@ -320,7 +436,6 @@ mod tests {
             output_operands: vec![],
             operations: vec![],
             constant_operand_ids_to_handles: Default::default(),
-            id_to_constant_tensor_operand_map: Default::default(),
             quantized: false,
         };
 
@@ -346,7 +461,6 @@ mod tests {
             output_operands: vec![],
             operations: vec![],
             constant_operand_ids_to_handles: Default::default(),
-            id_to_constant_tensor_operand_map: Default::default(),
             quantized: false,
         };
 
@@ -370,7 +484,6 @@ mod tests {
             output_operands: vec![],
             operations: vec![],
             constant_operand_ids_to_handles: Default::default(),
-            id_to_constant_tensor_operand_map: Default::default(),
             quantized: false,
         };
 
@@ -386,7 +499,6 @@ mod tests {
             output_operands: vec![],
             operations: vec![],
             constant_operand_ids_to_handles: Default::default(),
-            id_to_constant_tensor_operand_map: Default::default(),
             quantized: false,
         };
 
@@ -424,7 +536,6 @@ mod tests {
             output_operands: vec![],
             operations: vec![],
             constant_operand_ids_to_handles: Default::default(),
-            id_to_constant_tensor_operand_map: Default::default(),
             quantized: false,
         };
 

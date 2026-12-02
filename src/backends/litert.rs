@@ -17,6 +17,10 @@ use std::sync::OnceLock;
 use litert_sys::{self as sys};
 
 use crate::backend_selection::DeviceType;
+pub use crate::converters::litert::{
+    is_spatial_op, transpose_hwio_to_ohwi, transpose_hwoi_to_ohwi, transpose_ihwo_to_ohwi,
+    transpose_iohw_to_ohwi, transpose_oihw_to_ohwi,
+};
 use crate::converters::{GraphConverter, LiteRtConverter};
 use crate::error::{Error, Result};
 use crate::mlcontext::{
@@ -31,14 +35,25 @@ use crate::{GraphError, GraphInfo};
 struct LiteRt;
 
 impl LiteRt {
-    fn env() -> sys::LiteRtEnvironment {
-        static ENV: OnceLock<usize> = OnceLock::new();
-        *ENV.get_or_init(|| {
+    fn env() -> Result<sys::LiteRtEnvironment> {
+        static ENV: OnceLock<std::result::Result<usize, String>> = OnceLock::new();
+        ENV.get_or_init(|| {
             let mut env = std::ptr::null_mut();
-            check(unsafe { sys::LiteRtCreateEnvironment(0, std::ptr::null(), &mut env) })
-                .expect("LiteRtCreateEnvironment failed");
-            env as usize
-        }) as *mut _
+            // SAFETY: LiteRT initializes the environment through a valid out pointer.
+            let status = unsafe { sys::LiteRtCreateEnvironment(0, std::ptr::null(), &mut env) };
+            if status != sys::kLiteRtStatusOk {
+                Err(format!("LiteRtCreateEnvironment failed: status code={status}").into())
+            } else if env.is_null() {
+                Err("LiteRtCreateEnvironment returned a null environment".into())
+            } else {
+                Ok(env as usize)
+            }
+        })
+        .as_ref()
+        .map(|env| *env as sys::LiteRtEnvironment)
+        .map_err(|reason| Error::ContextCreationError {
+            source: reason.clone().into(),
+        })
     }
 }
 
@@ -105,6 +120,7 @@ impl LiteRtGraph {
         output_order: Vec<(String, u32)>,
         float16_emulated: bool,
     ) -> Result<Self> {
+        let environment = LiteRt::env()?;
         let owned = model_bytes.into_boxed_slice();
         unsafe {
             let mut model = std::ptr::null_mut();
@@ -125,12 +141,8 @@ impl LiteRtGraph {
             ))?;
 
             let mut compiled = std::ptr::null_mut();
-            let status = sys::LiteRtCreateCompiledModel(
-                LiteRt::env(),
-                model.as_ptr(),
-                options,
-                &mut compiled,
-            );
+            let status =
+                sys::LiteRtCreateCompiledModel(environment, model.as_ptr(), options, &mut compiled);
             sys::LiteRtDestroyOptions(options);
             check(status)?;
             let compiled = NonNull::new(compiled).ok_or_else(|| Error::GraphBuildError {
@@ -266,7 +278,7 @@ impl LiteRtTensor {
         let mut handle = std::ptr::null_mut();
         check(unsafe {
             sys::LiteRtCreateManagedTensorBuffer(
-                LiteRt::env(),
+                LiteRt::env()?,
                 sys::kLiteRtTensorBufferTypeHostMemory,
                 &tensor_type,
                 size_bytes,
@@ -313,19 +325,6 @@ pub(crate) struct LiteRtContext {
     tensors: Vec<LiteRtTensor>,
     device_type: DeviceType,
     pub(crate) needs_layout_fix: bool,
-}
-
-/// Whether `op` interprets its input as NCHW and needs the NHWC layout transposes.
-pub fn is_spatial_op(op: &Operation) -> bool {
-    matches!(
-        op,
-        Operation::Conv2d { .. }
-            | Operation::ConvTranspose2d { .. }
-            | Operation::MaxPool2d { .. }
-            | Operation::AveragePool2d { .. }
-            | Operation::L2Pool2d { .. }
-            | Operation::InstanceNormalization { .. }
-    )
 }
 
 /// Operands whose 4-D layout must be rewritten NCHW -> NHWC.
@@ -848,116 +847,6 @@ fn transpose_nhwc_to_nchw(data: &[u8], shape: &[u64]) -> Vec<u8> {
     out
 }
 
-/// Transpose weight data from OIHW (`[O, I, H, W]`) to OHWI (`[O, H, W, I]`) layout.
-pub fn transpose_oihw_to_ohwi(data: &[u8], o: usize, i: usize, h: usize, w: usize) -> Vec<u8> {
-    let esz = data.len() / (o * i * h * w);
-    if esz == 0 || esz * o * i * h * w != data.len() {
-        return data.to_vec();
-    }
-    let mut out = vec![0u8; data.len()];
-    for oo in 0..o {
-        for ii in 0..i {
-            for hh in 0..h {
-                for ww in 0..w {
-                    let src = ((oo * i + ii) * h + hh) * w + ww;
-                    let dst = ((oo * h + hh) * w + ww) * i + ii;
-                    out[dst * esz..(dst + 1) * esz]
-                        .copy_from_slice(&data[src * esz..(src + 1) * esz]);
-                }
-            }
-        }
-    }
-    out
-}
-
-/// Transpose weight data from IOHW (`[I, O, H, W]`) to OHWI (`[O, H, W, I]`) layout.
-pub fn transpose_iohw_to_ohwi(data: &[u8], i: usize, o: usize, h: usize, w: usize) -> Vec<u8> {
-    let esz = data.len() / (i * o * h * w);
-    if esz == 0 || esz * i * o * h * w != data.len() {
-        return data.to_vec();
-    }
-    let mut out = vec![0u8; data.len()];
-    for oo in 0..o {
-        for hh in 0..h {
-            for ww in 0..w {
-                for ii in 0..i {
-                    let src = ((ii * o + oo) * h + hh) * w + ww;
-                    let dst = ((oo * h + hh) * w + ww) * i + ii;
-                    out[dst * esz..(dst + 1) * esz]
-                        .copy_from_slice(&data[src * esz..(src + 1) * esz]);
-                }
-            }
-        }
-    }
-    out
-}
-
-/// Transpose weight data from HWOI (`[H, W, O, I]`) to OHWI (`[O, H, W, I]`) layout.
-pub fn transpose_hwoi_to_ohwi(data: &[u8], h: usize, w: usize, o: usize, i: usize) -> Vec<u8> {
-    let esz = data.len() / (h * w * o * i);
-    if esz == 0 || esz * h * w * o * i != data.len() {
-        return data.to_vec();
-    }
-    let mut out = vec![0u8; data.len()];
-    for oo in 0..o {
-        for hh in 0..h {
-            for ww in 0..w {
-                for ii in 0..i {
-                    let src = ((hh * w + ww) * o + oo) * i + ii;
-                    let dst = ((oo * h + hh) * w + ww) * i + ii;
-                    out[dst * esz..(dst + 1) * esz]
-                        .copy_from_slice(&data[src * esz..(src + 1) * esz]);
-                }
-            }
-        }
-    }
-    out
-}
-
-/// Transpose weight data from HWIO (`[H, W, I, O]`) to OHWI (`[O, H, W, I]`) layout.
-pub fn transpose_hwio_to_ohwi(data: &[u8], h: usize, w: usize, i: usize, o: usize) -> Vec<u8> {
-    let esz = data.len() / (h * w * i * o);
-    if esz == 0 || esz * h * w * i * o != data.len() {
-        return data.to_vec();
-    }
-    let mut out = vec![0u8; data.len()];
-    for oo in 0..o {
-        for hh in 0..h {
-            for ww in 0..w {
-                for ii in 0..i {
-                    let src = ((hh * w + ww) * i + ii) * o + oo;
-                    let dst = ((oo * h + hh) * w + ww) * i + ii;
-                    out[dst * esz..(dst + 1) * esz]
-                        .copy_from_slice(&data[src * esz..(src + 1) * esz]);
-                }
-            }
-        }
-    }
-    out
-}
-
-/// Transpose weight data from IHWO (`[I, H, W, O]`) to OHWI (`[O, H, W, I]`) layout.
-pub fn transpose_ihwo_to_ohwi(data: &[u8], i: usize, h: usize, w: usize, o: usize) -> Vec<u8> {
-    let esz = data.len() / (i * h * w * o);
-    if esz == 0 || esz * i * h * w * o != data.len() {
-        return data.to_vec();
-    }
-    let mut out = vec![0u8; data.len()];
-    for oo in 0..o {
-        for hh in 0..h {
-            for ww in 0..w {
-                for ii in 0..i {
-                    let src = ((ii * h + hh) * w + ww) * o + oo;
-                    let dst = ((oo * h + hh) * w + ww) * i + ii;
-                    out[dst * esz..(dst + 1) * esz]
-                        .copy_from_slice(&data[src * esz..(src + 1) * esz]);
-                }
-            }
-        }
-    }
-    out
-}
-
 /// Transpose filter data from any WebNN layout (OIHW/HWIO/IHWO) to TFLite-native OHWI.
 fn transpose_filter_to_ohwi(data: &[u8], shape: &[u64], layout: ConvLayout) -> Vec<u8> {
     let s = |i: usize| shape[i] as usize;
@@ -1280,7 +1169,7 @@ impl LiteRtContext {
         _rustnn_options: Option<&RustNNOptions>,
     ) -> Result<Self> {
         let _ = litert::set_global_log_severity(litert::LogSeverity::Warning);
-        LiteRt::env();
+        LiteRt::env()?;
         Ok(Self {
             tensors: Vec::new(),
             device_type,
@@ -1300,10 +1189,12 @@ impl LiteRtContext {
 // Impls for Backend Trait
 impl ListDevices for LiteRtContext {
     fn list_devices() -> Vec<crate::backend_selection::BackendDevice> {
-        if LiteRt::env().is_null() {
-            return vec![];
-        }
-        vec![
+        Self::try_list_devices().unwrap_or_default()
+    }
+
+    fn try_list_devices() -> Result<Vec<crate::backend_selection::BackendDevice>> {
+        LiteRt::env()?;
+        Ok(vec![
             crate::backend_selection::BackendDevice::LiteRt {
                 device_type: DeviceType::Cpu,
             },
@@ -1313,7 +1204,7 @@ impl ListDevices for LiteRtContext {
             crate::backend_selection::BackendDevice::LiteRt {
                 device_type: DeviceType::Npu,
             },
-        ]
+        ])
     }
 }
 

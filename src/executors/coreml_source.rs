@@ -1,7 +1,8 @@
 //! Opt-in source compiler for native application qualification.
 use super::{
-    CompiledCoremlModel, CoremlComputeUnits, CoremlLoadRoute, CoremlModelBacking,
-    CoremlNativeSession, LoadTrace, ReleaseOnDrop, nsurl_from_path, shim_error_to_string,
+    CompiledCoremlModel, CoremlComputeUnits, CoremlFeatureAliases, CoremlLoadRoute,
+    CoremlModelBacking, CoremlNativeSession, LoadTrace, ReleaseOnDrop, model_aliases,
+    nsurl_from_path, shim_error_to_string,
 };
 use crate::{converters, error::GraphError, protos::coreml::specification::Model};
 use objc::rc::autoreleasepool;
@@ -367,14 +368,31 @@ fn load_persistent_bundle(
             }
             Ok(model)
         })?;
+        // A Pipeline loaded child by child carries no alias metadata; a single program
+        // is an ordinary `MLModel` whose metadata may rename features.
+        let aliases = if plan.is_some() {
+            Ok(CoremlFeatureAliases::none())
+        } else {
+            model_aliases(model, None)
+        };
+        let aliases = match aliases {
+            Ok(aliases) => aliases,
+            Err(error) => {
+                let _: () = msg_send![model, release];
+                return Err(error);
+            }
+        };
         // The shim returns an owned (+1) model; `CompiledCoremlModel`'s Drop releases it.
+        // The bundle stays in place for the cache owner.
         Ok(CompiledCoremlModel {
             model,
             compute_unit: name,
             diagnostics: trace.finish(route, name),
-            backing: CoremlModelBacking::Persistent {
-                compiled_dir: bundle_dir.to_path_buf(),
-            },
+            aliases: Box::new(aliases),
+            // Only a single MLProgram accepts output backings; the plan exists exactly
+            // when the cached model is a native Pipeline.
+            has_single_program_output_scope: plan.is_none(),
+            backing: CoremlModelBacking::Persistent,
         })
     })
 }
@@ -692,7 +710,14 @@ mod tests {
                         .unwrap()
                         .cast(),
                 );
-                let outputs = collect_outputs(result.0, session.model.model, None).unwrap();
+                let outputs = collect_outputs(
+                    result.0,
+                    session.model.model,
+                    &session.model.aliases,
+                    None,
+                    &std::collections::HashMap::new(),
+                )
+                .unwrap();
                 let [out] = outputs.as_slice() else {
                     panic!("unexpected outputs: {outputs:?}")
                 };

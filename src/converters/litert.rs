@@ -25,10 +25,128 @@ use crate::operator_options::{MLPadOptions, MLPool2dOptions, MLResample2dOptions
 use crate::operators::Operation;
 
 use super::{ConvertedGraph, GraphConverter};
-use crate::backends::litert::{
-    is_spatial_op, transpose_hwio_to_ohwi, transpose_hwoi_to_ohwi, transpose_ihwo_to_ohwi,
-    transpose_iohw_to_ohwi, transpose_oihw_to_ohwi,
-};
+/// Whether `op` interprets its input as NCHW and needs the NHWC layout transposes.
+pub fn is_spatial_op(op: &Operation) -> bool {
+    matches!(
+        op,
+        Operation::Conv2d { .. }
+            | Operation::ConvTranspose2d { .. }
+            | Operation::MaxPool2d { .. }
+            | Operation::AveragePool2d { .. }
+            | Operation::L2Pool2d { .. }
+            | Operation::InstanceNormalization { .. }
+    )
+}
+
+/// Transpose weight data from OIHW (`[O, I, H, W]`) to OHWI (`[O, H, W, I]`) layout.
+pub fn transpose_oihw_to_ohwi(data: &[u8], o: usize, i: usize, h: usize, w: usize) -> Vec<u8> {
+    let esz = data.len() / (o * i * h * w);
+    if esz == 0 || esz * o * i * h * w != data.len() {
+        return data.to_vec();
+    }
+    let mut out = vec![0u8; data.len()];
+    for oo in 0..o {
+        for ii in 0..i {
+            for hh in 0..h {
+                for ww in 0..w {
+                    let src = ((oo * i + ii) * h + hh) * w + ww;
+                    let dst = ((oo * h + hh) * w + ww) * i + ii;
+                    out[dst * esz..(dst + 1) * esz]
+                        .copy_from_slice(&data[src * esz..(src + 1) * esz]);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Transpose weight data from IOHW (`[I, O, H, W]`) to OHWI (`[O, H, W, I]`) layout.
+pub fn transpose_iohw_to_ohwi(data: &[u8], i: usize, o: usize, h: usize, w: usize) -> Vec<u8> {
+    let esz = data.len() / (i * o * h * w);
+    if esz == 0 || esz * i * o * h * w != data.len() {
+        return data.to_vec();
+    }
+    let mut out = vec![0u8; data.len()];
+    for oo in 0..o {
+        for hh in 0..h {
+            for ww in 0..w {
+                for ii in 0..i {
+                    let src = ((ii * o + oo) * h + hh) * w + ww;
+                    let dst = ((oo * h + hh) * w + ww) * i + ii;
+                    out[dst * esz..(dst + 1) * esz]
+                        .copy_from_slice(&data[src * esz..(src + 1) * esz]);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Transpose weight data from HWOI (`[H, W, O, I]`) to OHWI (`[O, H, W, I]`) layout.
+pub fn transpose_hwoi_to_ohwi(data: &[u8], h: usize, w: usize, o: usize, i: usize) -> Vec<u8> {
+    let esz = data.len() / (h * w * o * i);
+    if esz == 0 || esz * h * w * o * i != data.len() {
+        return data.to_vec();
+    }
+    let mut out = vec![0u8; data.len()];
+    for oo in 0..o {
+        for hh in 0..h {
+            for ww in 0..w {
+                for ii in 0..i {
+                    let src = ((hh * w + ww) * o + oo) * i + ii;
+                    let dst = ((oo * h + hh) * w + ww) * i + ii;
+                    out[dst * esz..(dst + 1) * esz]
+                        .copy_from_slice(&data[src * esz..(src + 1) * esz]);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Transpose weight data from HWIO (`[H, W, I, O]`) to OHWI (`[O, H, W, I]`) layout.
+pub fn transpose_hwio_to_ohwi(data: &[u8], h: usize, w: usize, i: usize, o: usize) -> Vec<u8> {
+    let esz = data.len() / (h * w * i * o);
+    if esz == 0 || esz * h * w * i * o != data.len() {
+        return data.to_vec();
+    }
+    let mut out = vec![0u8; data.len()];
+    for oo in 0..o {
+        for hh in 0..h {
+            for ww in 0..w {
+                for ii in 0..i {
+                    let src = ((hh * w + ww) * i + ii) * o + oo;
+                    let dst = ((oo * h + hh) * w + ww) * i + ii;
+                    out[dst * esz..(dst + 1) * esz]
+                        .copy_from_slice(&data[src * esz..(src + 1) * esz]);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Transpose weight data from IHWO (`[I, H, W, O]`) to OHWI (`[O, H, W, I]`) layout.
+pub fn transpose_ihwo_to_ohwi(data: &[u8], i: usize, h: usize, w: usize, o: usize) -> Vec<u8> {
+    let esz = data.len() / (i * h * w * o);
+    if esz == 0 || esz * i * h * w * o != data.len() {
+        return data.to_vec();
+    }
+    let mut out = vec![0u8; data.len()];
+    for oo in 0..o {
+        for hh in 0..h {
+            for ww in 0..w {
+                for ii in 0..i {
+                    let src = ((ii * h + hh) * w + ww) * o + oo;
+                    let dst = ((oo * h + hh) * w + ww) * i + ii;
+                    out[dst * esz..(dst + 1) * esz]
+                        .copy_from_slice(&data[src * esz..(src + 1) * esz]);
+                }
+            }
+        }
+    }
+    out
+}
 
 /// Converts a graph to a TFLite flatbuffer for the LiteRT interpreter (NCHW operands become NHWC).
 pub struct LiteRtConverter;
@@ -1681,8 +1799,7 @@ impl<'a> TfliteContext<'a> {
         };
         let is_edge = options
             .as_ref()
-            .map(|o| o.mode.eq_ignore_ascii_case("edge"))
-            .unwrap_or(false);
+            .is_some_and(|o| o.mode == crate::operator_enums::MLPaddingMode::Edge);
         if !is_edge {
             return false;
         }
@@ -5979,7 +6096,7 @@ impl<'a> TfliteContext<'a> {
                 (Some(builtin_options), builtin_options_type)
             }
             Operation::Cast { data_type, .. } => {
-                let out_dt = datatype_to_tflite(crate::graph::DataType::from(*data_type))?;
+                let out_dt = datatype_to_tflite(*data_type)?;
                 let in_dt = graph
                     .operand(input_id)
                     .map(|o| datatype_to_tflite(o.descriptor.data_type).expect("unsupported dtype"))
@@ -6625,10 +6742,12 @@ fn datatype_to_tflite(dt: DataType) -> Result<tflite::TensorType, GraphError> {
         DataType::Int8 => tflite::TensorType::INT8,
         DataType::Uint8 => tflite::TensorType::UINT8,
         DataType::Int4 => tflite::TensorType::INT4,
-        DataType::Uint4 => Err(GraphError::UnsupportedDataType {
-            data_type: DataType::Uint4,
-            backend: Backend::Litert,
-        })?,
+        DataType::Bfloat16 | DataType::Float8e4m3 | DataType::Uint4 => {
+            Err(GraphError::UnsupportedDataType {
+                data_type: dt,
+                backend: Backend::Litert,
+            })?
+        }
     })
 }
 
@@ -6647,13 +6766,14 @@ fn parse_mlnumber(value: Option<&serde_json::Value>) -> Option<f64> {
     }
 }
 
+/// Concrete TFLite dimensions for a WebNN shape: dynamic dimensions use their `max_size`.
+///
+/// TFLite multiplies dims to count elements and the backend cannot resize tensors, so a `-1`
+/// would make the count wrong and a reshape to the max-sized target would fail to prepare.
 fn dimensions_to_i32(shape: &[Dimension]) -> Vec<i32> {
     shape
         .iter()
-        .map(|d| match d {
-            Dimension::Static(n) => *n as i32,
-            Dimension::Dynamic(_) => -1,
-        })
+        .map(|d| d.get_static_or_max_size() as i32)
         .collect()
 }
 
@@ -6681,9 +6801,7 @@ fn opcode_version(code: i32) -> i32 {
 /// WebNN's reflection padding mirrors without repeating the edge, which is TFLite's
 /// REFLECT mode. The other modes have their own kernels.
 fn is_reflect_pad(options: Option<&MLPadOptions>) -> bool {
-    options
-        .map(|o| o.mode.eq_ignore_ascii_case("reflection"))
-        .unwrap_or(false)
+    options.is_some_and(|o| o.mode == crate::operator_enums::MLPaddingMode::Reflection)
 }
 
 /// WebNN's default interpolation mode is nearest neighbour; only `"linear"` selects the
@@ -7859,8 +7977,7 @@ fn build_native<'a>(graph: &'a GraphInfo) -> Result<Vec<u8>, GraphError> {
             &mut ctx.fbb,
             &tflite::BufferArgs {
                 data: Some(data_vec),
-                offset: 0,
-                size: 0,
+                ..Default::default()
             },
         );
         buffer_offsets.push(buf);
@@ -7873,8 +7990,7 @@ fn build_native<'a>(graph: &'a GraphInfo) -> Result<Vec<u8>, GraphError> {
         &mut ctx.fbb,
         &tflite::BufferArgs {
             data: Some(meta_data_vec),
-            offset: 0,
-            size: 0,
+            ..Default::default()
         },
     );
     let meta_buf_idx = buffer_offsets.len() as u32;
@@ -8016,7 +8132,6 @@ mod tests {
             output_operands: vec![1],
             operations: vec![op(op_type, &[0], &[1])],
             constant_operand_ids_to_handles: HashMap::new(),
-            id_to_constant_tensor_operand_map: HashMap::new(),
             quantized: false,
         }
     }
@@ -8049,9 +8164,28 @@ mod tests {
             output_operands: vec![2],
             operations: vec![op(op_type, &[0, 1], &[2])],
             constant_operand_ids_to_handles: HashMap::new(),
-            id_to_constant_tensor_operand_map: HashMap::new(),
             quantized: false,
         }
+    }
+
+    /// TFLite multiplies tensor dims to count elements, so a dynamic dimension must be
+    /// serialized at its `max_size` rather than `-1` (a max-sized `[1, 4, 2, 2]` operand was
+    /// counted as 4 elements against a reshape target of 16).
+    #[test]
+    fn dynamic_dimensions_use_their_max_size() {
+        let dynamic = |name: &str, max_size| {
+            Dimension::Dynamic(crate::graph::DynamicDimension {
+                name: name.into(),
+                max_size,
+            })
+        };
+        let shape = vec![
+            Dimension::Static(1),
+            Dimension::Static(4),
+            dynamic("h", 2),
+            dynamic("w", 2),
+        ];
+        assert_eq!(dimensions_to_i32(&shape), vec![1, 4, 2, 2]);
     }
 
     fn convert_ok(graph: &GraphInfo) -> Vec<u8> {
@@ -8071,6 +8205,7 @@ mod tests {
         eprintln!("Dumped {} bytes to /tmp/our_model.bin", bytes.len());
     }
 
+    #[cfg(feature = "litert-runtime")]
     #[test]
     fn test_model_loads_in_litert() {
         let graph = make_unary("abs", vec![4]);
@@ -8131,7 +8266,6 @@ mod tests {
             output_operands: vec![2],
             operations: vec![op("matmul", &[0, 1], &[2])],
             constant_operand_ids_to_handles: HashMap::new(),
-            id_to_constant_tensor_operand_map: HashMap::new(),
             quantized: false,
         };
         convert_ok(&graph);
@@ -8184,7 +8318,6 @@ mod tests {
             output_operands: vec![2],
             operations: vec![op("conv2d", &[0, 1], &[2])],
             constant_operand_ids_to_handles: constants,
-            id_to_constant_tensor_operand_map: HashMap::new(),
             quantized: false,
         };
         convert_ok(&graph);
@@ -8287,7 +8420,6 @@ mod tests {
             output_operands: vec![3],
             operations: vec![op("scatterND", &[0, 1, 2], &[3])],
             constant_operand_ids_to_handles: HashMap::new(),
-            id_to_constant_tensor_operand_map: HashMap::new(),
             quantized: false,
         };
         if constant_indices {
