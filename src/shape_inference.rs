@@ -1731,6 +1731,49 @@ pub fn infer_gather_shape_dimensions(
     Ok(output_shape)
 }
 
+/// Infer the shape shared by both topK outputs: the input shape with `axis` replaced by `k`.
+///
+/// `axis` defaults to the last dimension. `k` must be in `[1, input_shape[axis]]`; a dynamic
+/// axis is rejected because `k` is a build-time constant that has to hold for every size.
+pub fn infer_top_k_shape_dimensions(
+    input_shape: &[Dimension],
+    k: u32,
+    axis: Option<u32>,
+) -> Result<Vec<Dimension>, GraphError> {
+    let rank = input_shape.len();
+    if rank == 0 {
+        return Err(GraphError::ShapeInferenceFailed {
+            reason: "topK input must have a rank of at least 1".to_string(),
+        });
+    }
+    let axis = axis.unwrap_or(rank as u32 - 1) as usize;
+    if axis >= rank {
+        return Err(GraphError::ShapeInferenceFailed {
+            reason: format!(
+                "topK axis {axis} out of bounds for input rank {rank}, input shape: {input_shape:?}"
+            ),
+        });
+    }
+    let axis_size = match &input_shape[axis] {
+        Dimension::Static(size) => *size,
+        Dimension::Dynamic(_) => {
+            return Err(GraphError::ShapeInferenceFailed {
+                reason: format!("topK axis {axis} must be static, input shape: {input_shape:?}"),
+            });
+        }
+    };
+    if k == 0 || k > axis_size {
+        return Err(GraphError::ShapeInferenceFailed {
+            reason: format!(
+                "topK k {k} must be in [1, {axis_size}] for axis {axis}, input shape: {input_shape:?}"
+            ),
+        });
+    }
+    let mut output_shape = input_shape.to_vec();
+    output_shape[axis] = Dimension::Static(k);
+    Ok(output_shape)
+}
+
 /// Represents the split specification
 #[derive(Debug, Clone)]
 pub enum SplitSpec {
@@ -3371,6 +3414,29 @@ mod tests {
     fn test_gather_invalid() {
         // Axis out of bounds
         assert!(infer_gather_shape(&[24], &[8], 1).is_err());
+    }
+
+    #[test]
+    fn test_infer_top_k_shape() {
+        use crate::graph::to_dimension_vector as dims;
+        // Router logits [tokens, experts] with the default (last) axis.
+        assert_eq!(
+            infer_top_k_shape_dimensions(&dims(&[5, 8]), 2, None).unwrap(),
+            dims(&[5, 2])
+        );
+        assert_eq!(
+            infer_top_k_shape_dimensions(&dims(&[5, 8, 3]), 4, Some(1)).unwrap(),
+            dims(&[5, 4, 3])
+        );
+        // k equal to the axis size is the sort() emulation.
+        assert_eq!(
+            infer_top_k_shape_dimensions(&dims(&[7]), 7, Some(0)).unwrap(),
+            dims(&[7])
+        );
+        assert!(infer_top_k_shape_dimensions(&dims(&[5, 8]), 0, None).is_err());
+        assert!(infer_top_k_shape_dimensions(&dims(&[5, 8]), 9, None).is_err());
+        assert!(infer_top_k_shape_dimensions(&dims(&[5, 8]), 1, Some(2)).is_err());
+        assert!(infer_top_k_shape_dimensions(&[], 1, None).is_err());
     }
 
     // Split tests

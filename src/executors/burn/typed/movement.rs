@@ -35,6 +35,7 @@ pub(crate) fn handles(op: &Operation) -> bool {
             | Operation::Slice { .. }
             | Operation::Concat { .. }
             | Operation::Split { .. }
+            | Operation::TopK { .. }
             | Operation::Tile { .. }
             | Operation::Reverse { .. }
             | Operation::Where { .. }
@@ -46,6 +47,37 @@ pub(crate) fn handles(op: &Operation) -> bool {
             | Operation::ScatterElements { .. }
             | Operation::ScatterND { .. }
     )
+}
+
+/// Ranks one line of `a` along `axis` for topK; `line` holds the other coordinates.
+///
+/// The draft leaves ties and NaN implementation-defined. This reference orders equal values
+/// by ascending index and treats NaN as larger than every number, so results are
+/// deterministic in both directions.
+fn top_k_order(a: &Array, line: &[usize], axis: usize, ascending: bool) -> Vec<usize> {
+    let mut c = line.to_vec();
+    let mut entries: Vec<(usize, Number)> = (0..a.shape[axis])
+        .map(|j| {
+            c[axis] = j;
+            (j, a.at(&c))
+        })
+        .collect();
+    let is_nan = |v: Number| matches!(v, Number::Float(f) if f.is_nan());
+    // Stable sort: equal values keep their ascending index order.
+    entries.sort_by(|&(_, x), &(_, y)| {
+        let ordering = match (is_nan(x), is_nan(y)) {
+            (true, true) => std::cmp::Ordering::Equal,
+            (true, false) => std::cmp::Ordering::Greater,
+            (false, true) => std::cmp::Ordering::Less,
+            (false, false) => x.compare(y).unwrap_or(std::cmp::Ordering::Equal),
+        };
+        if ascending {
+            ordering
+        } else {
+            ordering.reverse()
+        }
+    });
+    entries.into_iter().map(|(j, _)| j).collect()
 }
 
 pub(crate) fn execute<B: Backend>(
@@ -184,6 +216,50 @@ pub(crate) fn execute<B: Backend>(
                 store(env, id, out)?;
                 start += size;
             }
+            return Ok(());
+        }
+        Operation::TopK {
+            input, k, options, ..
+        } => {
+            let a = Array::load(env, *input)?;
+            let rank = a.shape.len();
+            let options = options.clone().unwrap_or_default();
+            let axis = axis(options.axis.unwrap_or(rank.max(1) as u32 - 1), rank)?;
+            let k = *k as usize;
+            if k == 0 || k > a.shape[axis] {
+                return Err(err("topK k is out of range for the selected axis"));
+            }
+            let mut shape = a.shape.clone();
+            shape[axis] = k;
+            // One ranking per line along the axis, reused for every output element of it.
+            let mut line = vec![usize::MAX; rank];
+            let mut ranked = Vec::new();
+            let mut values = Vec::with_capacity(shape.iter().product());
+            let mut indices = Vec::with_capacity(values.capacity());
+            for i in 0..shape.iter().product::<usize>() {
+                let mut c = unravel(i, &shape);
+                let position = std::mem::replace(&mut c[axis], 0);
+                if c != line {
+                    ranked = top_k_order(&a, &c, axis, options.ascending);
+                    line.clone_from(&c);
+                }
+                c[axis] = ranked[position];
+                values.push(a.at(&c));
+                indices.push(Number::Int(ranked[position] as i128));
+            }
+            let [values_id, indices_id] = op.outputs() else {
+                return Err(err("topK expects a values and an indices output"));
+            };
+            let indices_shape = shape.clone();
+            store(env, *values_id, Array { shape, values })?;
+            store(
+                env,
+                *indices_id,
+                Array {
+                    shape: indices_shape,
+                    values: indices,
+                },
+            )?;
             return Ok(());
         }
         Operation::Tile {

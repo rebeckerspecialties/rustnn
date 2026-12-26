@@ -114,7 +114,7 @@ fn validate_plan(plan: &BurnGraphPlan) -> Result<(), GraphError> {
             Operation::Lstm { options, .. } => {
                 2 + usize::from(options.as_ref().is_some_and(|o| o.return_sequence))
             }
-            Operation::LstmCell { .. } => 2,
+            Operation::LstmCell { .. } | Operation::TopK { .. } => 2,
             _ => 1,
         };
         if expected_outputs == 0 || op.outputs().len() != expected_outputs {
@@ -163,7 +163,13 @@ fn validate_plan(plan: &BurnGraphPlan) -> Result<(), GraphError> {
             Operation::DequantizeLinear { scale, .. } => plan.operand_types[scale],
             _ => first_type,
         };
-        for &id in op.outputs() {
+        for (position, &id) in op.outputs().iter().enumerate() {
+            // topK pairs the selected values with their int32 indices.
+            let output_type = if position == 1 && matches!(op, Operation::TopK { .. }) {
+                DataType::Int32
+            } else {
+                output_type
+            };
             if plan.operand_types.get(&id) != Some(&output_type) || !available.insert(id) {
                 return Err(err(format!(
                     "{} has a duplicate output or inconsistent type for operand {id}",

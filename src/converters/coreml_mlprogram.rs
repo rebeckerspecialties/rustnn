@@ -705,6 +705,7 @@ mod mil_ops {
     pub const GATHER: &str = "gather";
     pub const GATHER_ALONG_AXIS: &str = "gather_along_axis";
     pub const SPLIT: &str = "split";
+    pub const TOPK: &str = "topk";
     pub const WHERE: &str = "select";
     pub const PAD: &str = "pad";
 
@@ -1714,6 +1715,9 @@ impl CoremlMlProgramConverter {
         if matches!(&op, Operation::Split { .. }) {
             return self.convert_split_operation(graph, op);
         }
+        if matches!(&op, Operation::TopK { .. }) {
+            return Self::convert_top_k_operation(graph, op);
+        }
 
         let mil_op_type = self.get_mil_op_type(op.op_type())?;
 
@@ -2351,6 +2355,64 @@ impl CoremlMlProgramConverter {
         op: &Operation,
     ) -> Result<MilOperation, GraphError> {
         self.convert_operation_with_overrides(graph, op, &HashMap::new())
+    }
+
+    /// Convert topK (multi-output) to MIL `topk`, which selects natively along one axis.
+    ///
+    /// MIL returns the selection sorted when `sort` is true and indexes with `int32`, which
+    /// is the WebNN indices type, so the two outputs map one to one without a cast.
+    fn convert_top_k_operation(
+        graph: &LoweringGraph<'_>,
+        op: &Operation,
+    ) -> Result<MilOperation, GraphError> {
+        let Operation::TopK {
+            input, k, options, ..
+        } = &op
+        else {
+            return Err(GraphError::ConversionFailed {
+                format: "CoreML MLProgram".to_string(),
+                reason: "expected TopK operator".to_string(),
+            });
+        };
+        let options = options.clone().unwrap_or_default();
+        let input_operand = graph
+            .operand(*input)
+            .ok_or_else(|| GraphError::ConversionFailed {
+                format: "CoreML MLProgram".to_string(),
+                reason: format!("topK input operand {input} not found"),
+            })?;
+        let rank = input_operand.descriptor.shape.len() as u32;
+        let axis = options.axis.unwrap_or(rank.saturating_sub(1));
+        let outputs: Vec<NamedValueType> = op
+            .output_operands()
+            .iter()
+            .map(|&id| Ok(Self::create_value(graph, id)?.1))
+            .collect::<Result<Vec<_>, GraphError>>()?;
+
+        let mut inputs: HashMap<String, Argument> = HashMap::new();
+        inputs.insert(
+            "x".to_string(),
+            Self::create_name_argument(operand_name(graph, *input)),
+        );
+        inputs.insert("k".to_string(), Self::create_int_argument(*k as i32));
+        inputs.insert("axis".to_string(), Self::create_int_argument(axis as i32));
+        inputs.insert(
+            "ascending".to_string(),
+            Self::create_immediate_bool(options.ascending),
+        );
+        inputs.insert(
+            "sort".to_string(),
+            Self::create_immediate_bool(options.sorted),
+        );
+        inputs.insert(
+            "return_indices".to_string(),
+            Self::create_immediate_bool(true),
+        );
+        inputs.insert(
+            "output_indices_dtype".to_string(),
+            Self::create_immediate_string("int32"),
+        );
+        Ok(Self::create_mil_operation(mil_ops::TOPK, inputs, outputs))
     }
 
     /// Convert split operation (multi-output)
@@ -13501,6 +13563,81 @@ mod tests {
             constant_operand_ids_to_handles: HashMap::new(),
             quantized: false,
         }
+    }
+
+    #[test]
+    fn test_top_k_lowers_to_one_native_mil_topk() {
+        use crate::protos::coreml::mil_spec::{DataType as MilDataType, value_type};
+        // Router logits [tokens = 4, experts = 8] -> top-2 values and int32 expert ids.
+        let operand = |name: &str, kind, data_type, shape: &[u32]| Operand {
+            name: Some(name.to_string()),
+            kind,
+            descriptor: OperandDescriptor {
+                data_type,
+                shape: s(shape),
+                pending_permutation: vec![],
+            },
+        };
+        let graph = GraphInfo {
+            input_operands: vec![0],
+            output_operands: vec![1, 2],
+            operands: vec![
+                operand("logits", OperandKind::Input, DataType::Float32, &[4, 8]),
+                operand("weights", OperandKind::Output, DataType::Float32, &[4, 2]),
+                operand("experts", OperandKind::Output, DataType::Int32, &[4, 2]),
+            ],
+            operations: vec![Operation::TopK {
+                input: 0,
+                k: 2,
+                options: None,
+                outputs: vec![1, 2],
+            }],
+            constant_operand_ids_to_handles: HashMap::new(),
+            quantized: false,
+        };
+        let converted = CoremlMlProgramConverter.convert(&graph).unwrap();
+        let block = decode_main_block(&converted.data);
+        let top_k: Vec<_> = block
+            .operations
+            .iter()
+            .filter(|op| op.r#type == mil_ops::TOPK)
+            .collect();
+        assert_eq!(
+            top_k.len(),
+            1,
+            "one native selection, no sort decomposition"
+        );
+        let top_k = top_k[0];
+        for name in [
+            "x",
+            "k",
+            "axis",
+            "ascending",
+            "sort",
+            "return_indices",
+            "output_indices_dtype",
+        ] {
+            assert!(top_k.inputs.contains_key(name), "missing {name}");
+        }
+        let output_types: Vec<_> = top_k
+            .outputs
+            .iter()
+            .map(|output| {
+                let Some(value_type::Type::TensorType(tensor)) =
+                    output.r#type.as_ref().and_then(|v| v.r#type.as_ref())
+                else {
+                    panic!("expected tensor");
+                };
+                (tensor.data_type, tensor.rank)
+            })
+            .collect();
+        assert_eq!(
+            output_types,
+            [
+                (MilDataType::Float32 as i32, 2),
+                (MilDataType::Int32 as i32, 2)
+            ]
+        );
     }
 
     #[test]

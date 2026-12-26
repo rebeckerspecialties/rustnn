@@ -49,8 +49,8 @@ use crate::{
         MLInstanceNormalizationOptions, MLLayerNormalizationOptions, MLLeakyReluOptions,
         MLLinearOptions, MLLstmCellOptions, MLLstmOptions, MLOperatorOptions, MLPadOptions,
         MLPool2dOptions, MLReduceOptions, MLResample2dOptions, MLReverseOptions, MLScatterOptions,
-        MLSliceOptions, MLSplitOptions, MLSqueezeOptions, MLTransposeOptions, MLTriangularOptions,
-        MLUnsqueezeOptions, OperandIndex, OperationExtras, OperatorOptions,
+        MLSliceOptions, MLSplitOptions, MLSqueezeOptions, MLTopKOptions, MLTransposeOptions,
+        MLTriangularOptions, MLUnsqueezeOptions, OperandIndex, OperationExtras, OperatorOptions,
     },
 };
 
@@ -682,6 +682,16 @@ pub enum Operation {
         outputs: Vec<OperandIndex>,
     },
 
+    // ---------- TopK ----------
+    /// topK() from the draft in <https://github.com/webmachinelearning/webnn/pull/987>:
+    /// `outputs[0]` holds the selected values, `outputs[1]` their `int32` indices along the axis.
+    TopK {
+        input: OperandIndex,
+        k: u32,
+        options: Option<MLTopKOptions>,
+        outputs: Vec<OperandIndex>,
+    },
+
     // ---------- Transpose ----------
     /// [transpose()](https://www.w3.org/TR/webnn/#dom-mlgraphbuilder-transpose)
     Transpose {
@@ -989,6 +999,7 @@ impl Operation {
             Operation::Softmax { .. } => "softmax",
             Operation::Slice { .. } => "slice",
             Operation::Split { .. } => "split",
+            Operation::TopK { .. } => "topK",
             Operation::Transpose { .. } => "transpose",
             Operation::Squeeze { .. } => "squeeze",
             Operation::Unsqueeze { .. } => "unsqueeze",
@@ -1157,6 +1168,7 @@ impl Operation {
             Operation::Softmax { input, .. } => vec![*input],
             Operation::Slice { input, .. } => vec![*input],
             Operation::Split { input, .. } => vec![*input],
+            Operation::TopK { input, .. } => vec![*input],
             Operation::Transpose { input, .. } => vec![*input],
             Operation::Squeeze { input, .. } => vec![*input],
             Operation::Unsqueeze { input, .. } => vec![*input],
@@ -1288,6 +1300,7 @@ impl Operation {
             Operation::Softmax { outputs, .. } => outputs,
             Operation::Slice { outputs, .. } => outputs,
             Operation::Split { outputs, .. } => outputs,
+            Operation::TopK { outputs, .. } => outputs,
             Operation::Transpose { outputs, .. } => outputs,
             Operation::Squeeze { outputs, .. } => outputs,
             Operation::Unsqueeze { outputs, .. } => outputs,
@@ -1413,6 +1426,7 @@ impl Operation {
             Operation::Softmax { options, .. } => opt_label!(options),
             Operation::Slice { options, .. } => opt_label!(options),
             Operation::Split { options, .. } => opt_label!(options),
+            Operation::TopK { options, .. } => opt_label!(options),
             Operation::Transpose { options, .. } => opt_label!(options),
             Operation::Squeeze { options, .. } => opt_label!(options),
             Operation::Unsqueeze { options, .. } => opt_label!(options),
@@ -1607,6 +1621,9 @@ impl Operation {
                 } else if !splits.is_empty() {
                     obj.insert("splits".to_string(), serde_json::json!(splits));
                 }
+            }
+            Operation::TopK { k, .. } => {
+                obj.insert("k".to_string(), serde_json::json!(k));
             }
             Operation::Tile { repetitions, .. } => {
                 obj.insert("repetitions".to_string(), serde_json::json!(repetitions));
@@ -2119,6 +2136,11 @@ impl Operation {
                 tag.clone(),
                 vec![*input],
                 OO::Split(options.clone().unwrap_or_default()),
+            ),
+            Operation::TopK { input, options, .. } => (
+                tag.clone(),
+                vec![*input],
+                OO::TopK(options.clone().unwrap_or_default()),
             ),
             Operation::Transpose { input, options, .. } => (
                 tag.clone(),
@@ -2830,6 +2852,12 @@ impl Operation {
                 splits: extras.splits,
                 split_equal_parts: extras.split_equal_parts,
                 options: attributes.as_split().cloned(),
+                outputs: outputs.to_vec(),
+            }),
+            "topK" if !input_operands.is_empty() => Some(Operation::TopK {
+                input: at(input_operands, 0)?,
+                k: extras.k?,
+                options: attributes.as_top_k().cloned(),
                 outputs: outputs.to_vec(),
             }),
             "transpose" if !input_operands.is_empty() => Some(Operation::Transpose {

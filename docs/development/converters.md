@@ -88,6 +88,9 @@ Rules that hold for every converter:
 - Large initializers go to `rustnn_external_weights.data` (`ONNX_EXTERNAL_WEIGHTS_FILENAME`).
 - `resample2d` emits exact integer sizes, computed as `floor(input_size * scale)` in
   double precision when explicit sizes are absent.
+- `topK` (draft, webnn#987) emits one `TopK` with `K` as an int64 initializer and casts the
+  int64 indices to int32. Float16, int8, uint8 and uint32 inputs are cast to a wider type the
+  ONNX Runtime kernel accepts and back; other types are rejected.
 
 ### TensorRT-RTX
 
@@ -284,6 +287,9 @@ Rules that hold for every converter:
   both returned and narrowed for `write_state` (macOS 26.7 and 27.3, every compute unit),
   and a runtime test covers `add`, `sub` and `gruCell`.
 - Every function uses the `CoreML8` opset (`MIL_OPSET`) with specification version 9.
+- `topK` (draft, webnn#987) emits one MIL `topk` with `sort`, `return_indices` and
+  `output_indices_dtype = "int32"`: values and indices map to the two WebNN outputs without a
+  cast or a sort decomposition. It is not a movement operation in the float16 passes.
 
 ### LiteRT
 
@@ -355,6 +361,8 @@ clears temporary state after failed runs. Serialized standalone execution valida
 structure and metadata at its external entry point and prepares a fresh runtime per call.
 Both paths retain tensor payload validation and kernel-result publication checks.
 Constant dimensions must be static; runtime inputs may use bounded dynamic dimensions.
+`topK` runs in the datatype-independent movement path: equal values keep ascending index
+order and NaN ranks above every number. The draft leaves both implementation-defined.
 Resampling shape inference floors scaled dimensions and dynamic bounds. Burn float
 resampling uses the same flooring rule as its integer path; explicit sizes override
 scales, and sampling coordinates use the actual output-to-input size ratio.

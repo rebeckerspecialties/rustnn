@@ -8609,6 +8609,101 @@ impl crate::converters::GraphConverter for OnnxConverter {
                     attribute: vec![], // No attributes for Slice in opset 13+
                     ..Default::default()
                 });
+            } else if let Operation::TopK {
+                input, k, options, ..
+            } = &op
+            {
+                // ONNX TopK: K is an int64 [1] input and the indices output is int64.
+                let options = options.clone().unwrap_or_default();
+                let input_operand = graph.operand(*input).ok_or_else(|| {
+                    Self::invalid_operand("topK input lookup", *input, Some((op, idx)))
+                })?;
+                let input_type = input_operand.descriptor.data_type;
+                let rank = input_operand.descriptor.shape.len();
+                let axis = options.axis.map_or(rank as i64 - 1, i64::from);
+                let &[values_id, indices_id] = op.output_operands() else {
+                    return Err(GraphError::ConversionFailed {
+                        format: "onnx".to_string(),
+                        reason: "topK expects a values and an indices output".to_string(),
+                    });
+                };
+                // ONNX Runtime's TopK kernel takes float32, float64, int32 and int64; route the
+                // other types through a wider type that represents every value exactly.
+                let kernel_type = match input_type {
+                    DataType::Float32 | DataType::Int32 | DataType::Int64 => None,
+                    DataType::Float16 => Some(ProtoDataType::Float),
+                    DataType::Int8 | DataType::Uint8 | DataType::Uint32 => {
+                        Some(ProtoDataType::Int64)
+                    }
+                    other => {
+                        Self::log_failed_operation_webnn_json(graph, idx);
+                        return Err(GraphError::ConversionFailed {
+                            format: "onnx".to_string(),
+                            reason: format!("topK does not support {other:?} input"),
+                        });
+                    }
+                };
+                let mut source = operand_name(graph, *input);
+                if let Some(kernel_type) = kernel_type {
+                    let widened = format!("{op_name}_input_cast");
+                    nodes.push(Self::create_cast_node(
+                        &format!("{op_name}_pre_cast"),
+                        source,
+                        widened.clone(),
+                        kernel_type,
+                    ));
+                    source = widened;
+                }
+                let k_name = format!("{op_name}_k");
+                initializers.push(TensorProto {
+                    name: k_name.clone(),
+                    data_type: ProtoDataType::Int64 as i32,
+                    dims: vec![1],
+                    int64_data: vec![i64::from(*k)],
+                    ..Default::default()
+                });
+                let int_attribute = |name: &str, value: i64| AttributeProto {
+                    name: name.to_string(),
+                    r#type: AttributeType::Int as i32,
+                    i: value,
+                    ..Default::default()
+                };
+                let values_name = operand_name(graph, values_id);
+                let kernel_values = if kernel_type.is_some() {
+                    format!("{op_name}_values")
+                } else {
+                    values_name.clone()
+                };
+                let kernel_indices = format!("{op_name}_indices_i64");
+                nodes.push(NodeProto {
+                    input: vec![source, k_name],
+                    output: vec![kernel_values.clone(), kernel_indices.clone()],
+                    name: op_name.clone(),
+                    op_type: "TopK".to_string(),
+                    attribute: vec![
+                        int_attribute("axis", axis),
+                        int_attribute("largest", i64::from(!options.ascending)),
+                        int_attribute("sorted", i64::from(options.sorted)),
+                    ],
+                    ..Default::default()
+                });
+                if kernel_type.is_some() {
+                    nodes.push(Self::create_cast_node(
+                        &format!("{op_name}_values_cast"),
+                        kernel_values,
+                        values_name,
+                        Self::data_type_code(input_type),
+                    ));
+                    if input_type == DataType::Float16 {
+                        output_ids_cast_to_float16.insert(values_id);
+                    }
+                }
+                nodes.push(Self::create_cast_node(
+                    &format!("{op_name}_indices_cast"),
+                    kernel_indices,
+                    operand_name(graph, indices_id),
+                    ProtoDataType::Int32,
+                ));
             } else if matches!(&op, Operation::Split { .. }) {
                 let axis_attr = match &op {
                     Operation::Split { options, .. } => {

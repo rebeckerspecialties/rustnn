@@ -39,8 +39,8 @@ use crate::operator_options::{
     MLInstanceNormalizationOptions, MLLayerNormalizationOptions, MLLeakyReluOptions,
     MLLinearOptions, MLLstmCellOptions, MLLstmOptions, MLOperatorOptions, MLPadOptions,
     MLPool2dOptions, MLReduceOptions, MLResample2dOptions, MLReverseOptions, MLScatterOptions,
-    MLSliceOptions, MLSplitOptions, MLSqueezeOptions, MLTransposeOptions, MLTriangularOptions,
-    MLUnsqueezeOptions, OperandIndex,
+    MLSliceOptions, MLSplitOptions, MLSqueezeOptions, MLTopKOptions, MLTransposeOptions,
+    MLTriangularOptions, MLUnsqueezeOptions, OperandIndex,
 };
 use crate::shape_inference::{
     ReduceOptions, SplitSpec, infer_concat_shape_dimensions, infer_conv_transpose2d_shape,
@@ -49,7 +49,8 @@ use crate::shape_inference::{
     infer_pool2d_shape_dimensions, infer_prelu_shape, infer_reduce_shape_dimensions,
     infer_resample2d_shape, infer_scatter_elements_shape, infer_scatter_nd_shape,
     infer_slice_shape, infer_split_shapes, infer_squeeze_shape, infer_tile_shape,
-    infer_transpose_shape_dimensions, infer_triangular_shape, infer_unsqueeze_shape_dimensions,
+    infer_top_k_shape_dimensions, infer_transpose_shape_dimensions, infer_triangular_shape,
+    infer_unsqueeze_shape_dimensions,
 };
 use crate::webnn_json::to_graph_json;
 use crate::{DataType, Operand, OperandDescriptor, OperandKind, Operation};
@@ -810,6 +811,33 @@ fn split_shape(
         .collect())
 }
 
+fn top_k_shape(
+    input: MLOperand,
+    operation: &Operation,
+    k: u32,
+    options: Option<&MLTopKOptions>,
+    graph: &GraphInfo,
+) -> Result<Vec<OperandDescriptor>> {
+    let operand = get_operand(input, graph)?;
+    let shape = infer_shape_err(
+        "topK",
+        operation,
+        infer_top_k_shape_dimensions(&operand.descriptor.shape, k, options.and_then(|o| o.axis)),
+    )?;
+    Ok(vec![
+        OperandDescriptor {
+            data_type: operand.descriptor.data_type,
+            shape: shape.clone(),
+            pending_permutation: vec![],
+        },
+        OperandDescriptor {
+            data_type: DataType::Int32,
+            shape,
+            pending_permutation: vec![],
+        },
+    ])
+}
+
 fn shape_op_shape(input: MLOperand, graph: &GraphInfo) -> Result<OperandDescriptor> {
     let operand = get_operand(input, graph)?;
     let rank = operand.descriptor.shape.len() as u32;
@@ -1414,6 +1442,17 @@ fn infer_descriptors_unchecked(
             options.as_ref(),
             graph,
         ),
+        Operation::TopK {
+            input, k, options, ..
+        } => top_k_shape(
+            MLOperand {
+                id: *input as usize,
+            },
+            operation,
+            *k,
+            options.as_ref(),
+            graph,
+        ),
         Operation::Gru {
             input,
             steps,
@@ -1913,7 +1952,7 @@ fn shape_inference_single_output(
             options,
             graph,
         ),
-        Operation::Split { .. } => {
+        Operation::Split { .. } | Operation::TopK { .. } => {
             panic!("This method only supports single output ops. Use shape_inference_multi_output")
         }
         Operation::Transpose { input, options, .. } => transpose_shape(
@@ -2665,6 +2704,38 @@ impl<'context, 'builder> MLGraphBuilder<'context, 'builder> {
             split_equal_parts: Some(num_splits),
             options: Some(options),
             outputs: output_ids,
+        };
+        self.add_multi_output_operation(operation)
+    }
+
+    /// Selects the `k` largest values of `input` along its last dimension, largest first.
+    /// Returns `[values, indices]`: both have the input shape with that dimension set to `k`;
+    /// `values` keeps the input data type and `indices` is `int32`.
+    ///
+    /// Draft operation from <https://github.com/webmachinelearning/webnn/pull/987>. The order
+    /// of equal values and of NaN is implementation-defined and differs between backends.
+    pub fn top_k(&mut self, input: MLOperand, k: u32) -> Result<Vec<MLOperand>> {
+        self.top_k_with_options(input, k, MLTopKOptions::default())
+    }
+
+    /// Same as [`Self::top_k`] with explicit [`MLTopKOptions`] (axis, smallest-first
+    /// selection, unsorted output).
+    pub fn top_k_with_options(
+        &mut self,
+        input: MLOperand,
+        k: u32,
+        options: MLTopKOptions,
+    ) -> Result<Vec<MLOperand>> {
+        let graph = self
+            .recorder
+            .as_mut()
+            .ok_or(GraphBuilderError::GraphAlreadyBuilt)?;
+        let base = graph.operands.len() as u32;
+        let operation = Operation::TopK {
+            input: input.id as u32,
+            k,
+            options: Some(options),
+            outputs: vec![base, base + 1],
         };
         self.add_multi_output_operation(operation)
     }

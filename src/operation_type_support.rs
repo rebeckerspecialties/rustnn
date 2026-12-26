@@ -147,6 +147,8 @@ fn spec_operation_name(operation: &Operation) -> Option<OperationName> {
         // TODO: get rid of those non-spec operations or find a proper way to handling those
         Operation::Squeeze { .. } | Operation::Unsqueeze { .. } => Some(OperationName::Reshape),
         Operation::Shape { .. } => None,
+        // Draft operation (webnn PR 987): any input data type, no generated rules yet.
+        Operation::TopK { .. } => None,
         _ => Some(
             operation
                 .op_type()
@@ -158,7 +160,7 @@ fn spec_operation_name(operation: &Operation) -> Option<OperationName> {
 
 fn output_name(operation: &Operation, index: usize) -> OperandName {
     match operation {
-        Operation::Split { .. } => OperandName::Outputs,
+        Operation::Split { .. } | Operation::TopK { .. } => OperandName::Outputs,
         Operation::Gru { .. } | Operation::Lstm { .. } | Operation::LstmCell { .. } => [
             OperandName::Outputs0,
             OperandName::Outputs1,
@@ -341,6 +343,7 @@ pub(crate) fn named_input_operands(operation: &Operation) -> Vec<(OperandName, u
         | Operation::Softmax { input, .. }
         | Operation::Slice { input, .. }
         | Operation::Split { input, .. }
+        | Operation::TopK { input, .. }
         | Operation::Transpose { input, .. }
         | Operation::Squeeze { input, .. }
         | Operation::Unsqueeze { input, .. }

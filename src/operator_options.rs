@@ -98,6 +98,8 @@ pub struct OperationExtras {
     pub splits: Vec<u32>,
     /// Number of equal parts of `split` when `splits` is a count.
     pub split_equal_parts: Option<u32>,
+    /// `k` of `topK`.
+    pub k: Option<u32>,
     /// `expand()` method argument `newShape` (not part of MLOperatorOptions).
     pub expand_new_shape: Option<Vec<MLDimension>>,
     /// `tile()` method argument `repetitions` (not part of MLOperatorOptions).
@@ -140,6 +142,9 @@ impl OperationExtras {
             }
             "concat" => {
                 out.axis = remove_u32(obj, "axis");
+            }
+            "topK" => {
+                out.k = remove_u32(obj, "k");
             }
             "expand" => {
                 let _ = obj.remove("axes");
@@ -1056,6 +1061,43 @@ pub struct MLSplitOptions {
     pub axis: u32,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// MLTopKOptions. topK (k is a builder method parameter).
+///
+/// Draft dictionary from <https://github.com/webmachinelearning/webnn/pull/987>. The order of
+/// equal values and of NaN is implementation-defined in the draft.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct MLTopKOptions {
+    /// Operation label.
+    #[serde(default)]
+    pub label: String,
+    /// Dimension to select along; `None` selects along the last dimension.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub axis: Option<u32>,
+    /// Select the `k` smallest values instead of the `k` largest (default `false`).
+    #[serde(default)]
+    pub ascending: bool,
+    /// Return the selection in sorted order (default `true`). When `false` the order is
+    /// implementation-defined.
+    #[serde(default = "default_true")]
+    pub sorted: bool,
+}
+
+impl Default for MLTopKOptions {
+    fn default() -> Self {
+        Self {
+            label: String::new(),
+            axis: None,
+            ascending: false,
+            sorted: true,
+        }
+    }
+}
+
 /// MLTransposeOptions. transpose.
 ///
 /// WebNN: <https://www.w3.org/TR/webnn/#dictdef-mltransposeoptions>
@@ -1215,6 +1257,9 @@ pub enum OperatorOptions {
     /// MLSplitOptions.
     Split(MLSplitOptions),
 
+    /// MLTopKOptions.
+    TopK(MLTopKOptions),
+
     /// MLTransposeOptions.
     Transpose(MLTransposeOptions),
 
@@ -1265,6 +1310,7 @@ impl OperatorOptions {
             OperatorOptions::ScatterElements(opt) => &opt.label,
             OperatorOptions::Slice(opt) => &opt.label,
             OperatorOptions::Split(opt) => &opt.label,
+            OperatorOptions::TopK(opt) => &opt.label,
             OperatorOptions::Transpose(opt) => &opt.label,
             OperatorOptions::Squeeze(opt) => &opt.label,
             OperatorOptions::Unsqueeze(opt) => &opt.label,
@@ -1326,6 +1372,7 @@ impl OperatorOptions {
                 "softmax" => try_opt!(MLOperatorOptions, Operator),
                 "slice" => try_opt!(MLSliceOptions, Slice),
                 "split" => try_opt!(MLSplitOptions, Split),
+                "topK" => try_opt!(MLTopKOptions, TopK),
                 "transpose" => try_opt!(MLTransposeOptions, Transpose),
                 "squeeze" => try_opt!(MLSqueezeOptions, Squeeze),
                 "unsqueeze" => try_opt!(MLUnsqueezeOptions, Unsqueeze),
@@ -1558,6 +1605,13 @@ impl OperatorOptions {
     pub fn as_split(&self) -> Option<&MLSplitOptions> {
         match self {
             OperatorOptions::Split(o) => Some(o),
+            _ => None,
+        }
+    }
+    /// The [`MLTopKOptions`] when this is the `topK` variant.
+    pub fn as_top_k(&self) -> Option<&MLTopKOptions> {
+        match self {
+            OperatorOptions::TopK(o) => Some(o),
             _ => None,
         }
     }
