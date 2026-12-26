@@ -260,6 +260,21 @@ test-coreml:
 benchmark-coreml-kv:
 	CARGO_PROFILE_RELEASE_LTO=false $(CARGO) run --release --features coreml-runtime,dynamic-inputs --example coreml_kv_benchmark -- $(if $(COREML_KV_CONFIG),"$(COREML_KV_CONFIG)",--self-contained)
 
+# Routed mixture-of-experts layer on topK. MOE_BACKEND: auto, burn-cpu, onnx, coreml, litert, trtx.
+MOE_BACKEND ?= auto
+MOE_FEATURES_onnx := --features onnx-runtime
+MOE_FEATURES_coreml := --features coreml-runtime
+MOE_FEATURES_litert := --features litert-runtime
+MOE_FEATURES_trtx := --features trtx-runtime
+MOE_ENV_onnx := $(ORT_ENV_VARS)
+.PHONY: benchmark-moe
+benchmark-moe:
+	$(MOE_ENV_$(MOE_BACKEND)) CARGO_PROFILE_RELEASE_LTO=false $(CARGO) run --release $(MOE_FEATURES_$(MOE_BACKEND)) --example moe_routed_layer -- --backend $(MOE_BACKEND) $(MOE_ARGS)
+
+.PHONY: test-moe-benchmark
+test-moe-benchmark:
+	$(CARGO) test --example moe_routed_layer
+
 .PHONY: test-coreml-kv-benchmark
 test-coreml-kv-benchmark:
 	$(CARGO) test --example coreml_kv_benchmark --no-default-features --features $(COREML_FEATURES)
@@ -547,6 +562,7 @@ help:
 	@echo "  test-webnn-wpt-chrome-headless - Run the browser WebNN WPT tests headlessly"
 	@echo ""
 	@echo "CoreML Conversion:"
+	@echo "  benchmark-moe      - Routed MoE layer strategies on topK (MOE_BACKEND=..., MOE_ARGS=...)"
 	@echo "  benchmark-coreml-kv - Measure KV-cache reuse with COREML_KV_CONFIG=..."
 	@echo "  build-coreml       - Build all targets with CoreML and dynamic inputs (macOS)"
 	@echo "  test-coreml        - Run CoreML unit/integration tests (optional TEST_FILTER=triangular)"

@@ -185,6 +185,9 @@ jobs:
         if: runner.os == 'macOS'
         run: make test-coreml-kv-benchmark
 
+      - name: Test routed MoE layer example
+        run: make test-moe-benchmark
+
       - name: Run cargo test (library only, CANN mock)
         run: cargo test --lib --features cann-runtime-mock
 

@@ -45,6 +45,8 @@
 - `benchmark-coreml-kv` runs self-contained attention/cache chaining by default; an external
   model/reference fixture is optional. macOS CI runs its numerical and cache-content gates
   via `make test-coreml-kv-benchmark`, without asserting a performance threshold.
+- `make test-moe-benchmark` runs the routed mixture-of-experts example's correctness, routing
+  and counter regressions on Burn CPU in the library test job, without a performance threshold.
 
 ## ONNX Runtime outage switch
 

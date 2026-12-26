@@ -154,6 +154,50 @@ so `accelerated = true` on an ONNX Runtime build without a GPU execution provide
 
 The selection order and the per-backend requirements are described in [Backends](https://rustnn.github.io/rustnn/api/rustnn/backend_selection/).
 
+### Routed mixture-of-experts layer
+
+`examples/moe_routed_layer.rs` runs one mixture-of-experts feed-forward block (router,
+`topK`, the selected SwiGLU experts, weighted output) several ways and checks each against a
+scalar reference. `topK` is the draft operation of
+[webnn#987](https://github.com/webmachinelearning/webnn/pull/987).
+
+| Strategy | What it is |
+|---|---|
+| `kernel-decode-direct` | Host stand-in for a device kernel that takes the k expert ids and indexes the selected weight blocks in place. No sort, packing or scratch |
+| `kernel-prefill-grouped` | Host stand-in for a device kernel that counts assignments per expert, prefix-sums the counts, packs token rows, runs one grouped multiply per expert and combines by token and routing weight. Scratch is bounded (`--scratch-rows`); what does not fit is processed in further passes, never dropped or rerouted |
+| `graph-dense-all` | One WebNN graph that evaluates every expert for every token and selects with `gatherElements` |
+| `graph-gather-matmul` | One WebNN graph that selects the weight blocks with `gather` and applies them with `matmul`: the portable indexed matmul |
+| `graph-split-grouped` | Two WebNN graphs split at `topK`: the host reads the ids, packs fixed per-expert buckets (`--bucket-slack`) and a second graph multiplies them; overflowing buckets take extra dispatches |
+
+The scenarios are single-token decode, prefill, prefill where every token selects the same
+experts, prefill with a dense random router, and a fixture whose k-th and (k+1)-th scores are
+equal. Fixtures with a designed margin must reproduce the reference expert ids exactly on
+every backend. Tie order is implementation-defined in the draft, so the tie fixture only
+requires a valid selection and an output that matches the reference evaluated with the
+backend's own ids.
+
+For each strategy the table and the JSON report (`--json`) give: correctness, the experts and
+token rows actually computed against the rows needed, passes, mid-layer synchronization
+points, routing bytes read back and uploaded mid-layer, layer boundary bytes, and step time.
+The counters are taken at the `MLContext` call sites; they cannot see copies inside a backend
+or driver. On CoreML the report adds the per-step deltas of
+`MLContext::rustnn_backend_statistics`. `weight_bytes_materialized_if_copied` is what a
+`gather` lowering that copies would materialize, not a measurement. Kernel strategies run
+scalar host code: their counters describe the access pattern, their times do not predict a
+device kernel.
+
+```bash
+make benchmark-moe                                   # automatic backend
+make benchmark-moe MOE_BACKEND=onnx MOE_ARGS="--experts 32 --k 8 --dim 1024 --hidden 512 --tokens 64"
+make benchmark-moe MOE_BACKEND=coreml MOE_ARGS="--accelerated --json target/moe-coreml.json"
+make test-moe-benchmark
+```
+
+Burn CPU is a reference interpreter: keep `--dim`, `--hidden` and `--tokens` small there.
+`--norm` selects the routing weights (`softmax-over-topk`, `softmax-then-topk`,
+`softmax-then-topk-renormalized`). The process exits with an error when a strategy is
+incorrect; a strategy a backend cannot build is reported as failed with its error.
+
 ### CoreML KV-cache benchmark
 
 `examples/coreml_kv_benchmark.rs` compares the byte-buffer reference path (`baseline`),
