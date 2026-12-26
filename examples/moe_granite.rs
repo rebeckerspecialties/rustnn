@@ -17,11 +17,18 @@
 //!     --model-dir <model-dir> --trace <trace-dir>/granite_trace.safetensors --backend onnx
 //! ```
 //!
+//! The trace may hold several chat turns; later turns reuse the KV cache of the common
+//! token prefix and are checked on their token ids. `--weights mapped` leaves the weights
+//! as bfloat16 in a read-only file mapping and runs a routed kernel directly on them, so
+//! the process allocates activations and the KV cache only. Memory is sampled after the
+//! load, at the first and last token of each turn.
+//!
 //! Real router logits come close to ties at the selection edge. A token whose ids differ
 //! from the trace is reported with its margin; below [`NEAR_TIE`] the difference is the
 //! implementation-defined order of topK, not an error.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -44,7 +51,7 @@ mod kernels;
 mod model;
 
 use graphs::Meter;
-use model::{MoeLayer, RouterNorm, Routing};
+use model::{MoeLayer, RouterNorm, Routing, silu};
 
 /// Router-logit gap under which a different selection is a tie-order difference.
 const NEAR_TIE: f32 = 1e-4;
@@ -85,6 +92,10 @@ struct Args {
     /// Packed scratch rows of the grouped kernel; 0 uses the balanced bucket total.
     #[arg(long, default_value_t = 0)]
     scratch_rows: usize,
+    /// `f32` widens every weight to float32 (needed by the graph strategies); `mapped`
+    /// computes on the bfloat16 file mapping with the routed kernel only.
+    #[arg(long, default_value = "f32")]
+    weights: String,
     #[arg(long)]
     json: Option<PathBuf>,
 }
@@ -145,6 +156,296 @@ fn int_tensor(archive: &SafeTensors, name: &str) -> Result<(Vec<usize>, Vec<i32>
     Ok((view.shape().to_vec(), values))
 }
 
+/// Read-only mapping of a file: pages load on first touch and stay clean, so the system
+/// can drop them without writing anything back.
+struct FileMap {
+    #[cfg(unix)]
+    pointer: *mut libc::c_void,
+    #[cfg(unix)]
+    len: usize,
+    #[cfg(not(unix))]
+    bytes: Vec<u8>,
+}
+
+impl FileMap {
+    #[cfg(unix)]
+    fn open(path: &Path) -> Result<Self> {
+        use std::os::fd::AsRawFd;
+        let file = std::fs::File::open(path).with_context(|| format!("{}", path.display()))?;
+        let len = file.metadata()?.len() as usize;
+        // SAFETY: a private read-only mapping of a file that stays open for the call.
+        let pointer = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        ensure!(pointer != libc::MAP_FAILED, "mapping {}", path.display());
+        Ok(Self { pointer, len })
+    }
+
+    #[cfg(not(unix))]
+    fn open(path: &Path) -> Result<Self> {
+        Ok(Self {
+            bytes: std::fs::read(path)?,
+        })
+    }
+
+    fn bytes(&self) -> &[u8] {
+        #[cfg(unix)]
+        // SAFETY: the mapping is `len` readable bytes until `drop`.
+        unsafe {
+            std::slice::from_raw_parts(self.pointer.cast(), self.len)
+        }
+        #[cfg(not(unix))]
+        &self.bytes
+    }
+}
+
+#[cfg(unix)]
+impl Drop for FileMap {
+    fn drop(&mut self) {
+        // SAFETY: unmaps exactly what `open` mapped.
+        unsafe { libc::munmap(self.pointer, self.len) };
+    }
+}
+
+/// Process memory at one point of the run.
+#[derive(Serialize, Debug, Clone, Copy, Default)]
+struct Memory {
+    /// Resident bytes: anonymous memory plus the file pages touched and still in memory.
+    resident_bytes: u64,
+    /// Anonymous resident bytes on Linux; the physical footprint on Apple platforms, the
+    /// figure iOS holds an app to. Clean pages of a file mapping are not part of either.
+    private_bytes: u64,
+    /// Linux: peak resident bytes since the previous sample. Apple: lifetime peak footprint.
+    peak_bytes: u64,
+}
+
+/// Samples the counters; on Linux it also restarts the peak for the next phase.
+fn sample_memory() -> Memory {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let field = |name: &str| {
+            status
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix(name)?
+                        .split_whitespace()
+                        .next()?
+                        .parse()
+                        .ok()
+                })
+                .unwrap_or(0u64)
+                * 1024
+        };
+        let memory = Memory {
+            resident_bytes: field("VmRSS:"),
+            private_bytes: field("RssAnon:"),
+            peak_bytes: field("VmHWM:"),
+        };
+        // "5" resets the peak resident set size.
+        let _ = std::fs::write("/proc/self/clear_refs", "5");
+        memory
+    }
+    #[cfg(target_vendor = "apple")]
+    // SAFETY: `proc_pid_rusage` fills the buffer of the flavor it is given.
+    unsafe {
+        // In libSystem on every Apple platform; the `libc` crate declares it for macOS only.
+        unsafe extern "C" {
+            fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut std::ffi::c_void) -> i32;
+        }
+        let mut info: libc::rusage_info_v4 = std::mem::zeroed();
+        if proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V4, (&raw mut info).cast()) == 0 {
+            return Memory {
+                resident_bytes: info.ri_resident_size,
+                private_bytes: info.ri_phys_footprint,
+                peak_bytes: info.ri_lifetime_max_phys_footprint,
+            };
+        }
+        Memory::default()
+    }
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+    Memory::default()
+}
+
+/// `[rows, columns]` weights in the `nn.Linear` layout, widened to float32 or left as
+/// bfloat16 bytes of the mapped checkpoint.
+enum Matrix<'a> {
+    F32(Vec<f32>),
+    Bf16(&'a [u8]),
+}
+
+impl Matrix<'_> {
+    fn element_bytes(&self) -> usize {
+        match self {
+            Matrix::F32(_) => 4,
+            Matrix::Bf16(_) => 2,
+        }
+    }
+
+    /// Rows `rows` applied to one input vector.
+    fn apply(&self, rows: Range<usize>, x: &[f32], out: &mut Vec<f32>) {
+        let columns = x.len();
+        match self {
+            Matrix::F32(weights) => out.extend(
+                weights[rows.start * columns..rows.end * columns]
+                    .chunks_exact(columns)
+                    .map(|row| dot(row, x)),
+            ),
+            Matrix::Bf16(bytes) => out.extend(
+                bytes[rows.start * columns * 2..rows.end * columns * 2]
+                    .chunks_exact(columns * 2)
+                    .map(|row| dot_bf16(row, x)),
+            ),
+        }
+    }
+
+    /// `x [n, input] @ self^T`: every row applied to every input vector.
+    fn linear(&self, x: &[f32], input: usize) -> Vec<f32> {
+        let rows = match self {
+            Matrix::F32(weights) => weights.len() / input,
+            Matrix::Bf16(bytes) => bytes.len() / 2 / input,
+        };
+        let mut out = Vec::with_capacity(x.len() / input * rows);
+        for vector in x.chunks_exact(input) {
+            self.apply(0..rows, vector, &mut out);
+        }
+        out
+    }
+
+    /// One row as float32 values.
+    fn row(&self, row: usize, columns: usize) -> Vec<f32> {
+        match self {
+            Matrix::F32(weights) => weights[row * columns..(row + 1) * columns].to_vec(),
+            Matrix::Bf16(bytes) => bytes[row * columns * 2..(row + 1) * columns * 2]
+                .chunks_exact(2)
+                .map(bf16_to_f32)
+                .collect(),
+        }
+    }
+}
+
+fn matrix<'a>(
+    archive: &SafeTensors<'a>,
+    name: &str,
+    shape: &[usize],
+    mapped: bool,
+) -> Result<Matrix<'a>> {
+    let view = archive
+        .tensor(name)
+        .with_context(|| format!("tensor {name}"))?;
+    if mapped && view.dtype() == Dtype::BF16 {
+        ensure!(view.shape() == shape, "{name}: shape {:?}", view.shape());
+        return Ok(Matrix::Bf16(view.data()));
+    }
+    Ok(Matrix::F32(float_tensor(archive, name, shape)?))
+}
+
+/// The MoE block on the checkpoint's own layout: `router [experts, dim]`,
+/// `input [experts * 2 * hidden, dim]` (gate rows, then up rows, per expert) and
+/// `output [experts * dim, hidden]`.
+struct MappedMoe<'a> {
+    router: Matrix<'a>,
+    input: Matrix<'a>,
+    output: Matrix<'a>,
+    experts: usize,
+    dim: usize,
+    hidden: usize,
+    k: usize,
+}
+
+/// Largest logits first, equal logits by ascending expert id; softmax over the selection.
+fn route_over_top_k(logits: &[f32], experts: usize, k: usize) -> Routing {
+    let mut ids = Vec::new();
+    let mut weights = Vec::new();
+    for row in logits.chunks_exact(experts) {
+        let mut order: Vec<usize> = (0..experts).collect();
+        order.sort_by(|&a, &b| row[b].total_cmp(&row[a]).then(a.cmp(&b)));
+        let max = row[order[0]];
+        let sum: f32 = order[..k].iter().map(|&e| (row[e] - max).exp()).sum();
+        for &expert in &order[..k] {
+            ids.push(expert as i32);
+            weights.push((row[expert] - max).exp() / sum);
+        }
+    }
+    Routing { k, ids, weights }
+}
+
+impl MappedMoe<'_> {
+    /// Routed evaluation grouped by expert: each selected block is read where it is
+    /// mapped, nothing is packed or copied, and unselected experts are never touched.
+    fn run(&self, x: &[f32]) -> (Vec<f32>, Routing, usize) {
+        let (dim, hidden, k) = (self.dim, self.hidden, self.k);
+        let routing = route_over_top_k(&self.router.linear(x, dim), self.experts, k);
+        let sorted = kernels::expert_order(&routing, self.experts);
+        let mut y = vec![0.0f32; x.len()];
+        let (mut projected, mut mixed, mut out) = (Vec::new(), Vec::new(), Vec::new());
+        let mut executed = 0;
+        for expert in 0..self.experts {
+            let ranks = sorted.offsets[expert] as usize..sorted.offsets[expert + 1] as usize;
+            executed += usize::from(!ranks.is_empty());
+            for rank in ranks {
+                let assignment = sorted.order[rank] as usize;
+                let token = assignment / k;
+                projected.clear();
+                let rows = expert * 2 * hidden..(expert + 1) * 2 * hidden;
+                self.input
+                    .apply(rows, &x[token * dim..(token + 1) * dim], &mut projected);
+                mixed.clear();
+                mixed.extend((0..hidden).map(|h| silu(projected[h]) * projected[hidden + h]));
+                out.clear();
+                self.output
+                    .apply(expert * dim..(expert + 1) * dim, &mixed, &mut out);
+                let weight = routing.weights[assignment];
+                for (y, o) in y[token * dim..(token + 1) * dim].iter_mut().zip(&out) {
+                    *y += weight * o;
+                }
+            }
+        }
+        (y, routing, executed)
+    }
+}
+
+/// MoE block weights in the form the selected `--weights` mode keeps them.
+enum Moe<'a> {
+    Dense(MoeLayer),
+    Mapped(MappedMoe<'a>),
+}
+
+impl Moe<'_> {
+    /// `(experts, dim, hidden, k)`.
+    fn shape(&self) -> (usize, usize, usize, usize) {
+        match self {
+            Moe::Dense(layer) => (layer.experts, layer.dim, layer.hidden, layer.k),
+            Moe::Mapped(moe) => (moe.experts, moe.dim, moe.hidden, moe.k),
+        }
+    }
+
+    fn logits(&self, x: &[f32]) -> Vec<f32> {
+        match self {
+            Moe::Dense(layer) => layer.logits(x),
+            Moe::Mapped(moe) => moe.router.linear(x, moe.dim),
+        }
+    }
+
+    /// Bytes of one expert's three weight blocks as stored.
+    fn expert_weight_bytes(&self) -> usize {
+        let (_, dim, hidden, _) = self.shape();
+        3 * dim
+            * hidden
+            * match self {
+                Moe::Dense(_) => 4,
+                Moe::Mapped(moe) => moe.input.element_bytes(),
+            }
+    }
+}
+
 /// Converts the checkpoint's stacked `nn.Linear` layout to the [`MoeLayer`] layout.
 ///
 /// `router [experts, dim]`, `input_linear [experts, 2 * hidden, dim]` (gate rows, then up
@@ -185,67 +486,105 @@ fn moe_layer_from_linear(
     layer
 }
 
-struct DecoderLayer {
+struct DecoderLayer<'a> {
     input_norm: Vec<f32>,
     post_norm: Vec<f32>,
-    q: Vec<f32>,
-    k: Vec<f32>,
-    v: Vec<f32>,
-    o: Vec<f32>,
-    moe: MoeLayer,
+    q: Matrix<'a>,
+    k: Matrix<'a>,
+    v: Matrix<'a>,
+    o: Matrix<'a>,
+    moe: Moe<'a>,
 }
 
-struct Granite {
+struct Granite<'a> {
     config: Config,
-    embed: Vec<f32>,
-    layers: Vec<DecoderLayer>,
+    embed: Matrix<'a>,
+    layers: Vec<DecoderLayer<'a>>,
     norm: Vec<f32>,
 }
 
-impl Granite {
-    fn load(dir: &Path) -> Result<Self> {
+impl<'a> Granite<'a> {
+    fn load(dir: &Path, bytes: &'a [u8], mapped: bool) -> Result<Self> {
         let config: Config = serde_json::from_slice(
             &std::fs::read(dir.join("config.json")).context("reading config.json")?,
         )?;
-        let bytes = std::fs::read(dir.join("model.safetensors")).context("reading weights")?;
-        let archive = SafeTensors::deserialize(&bytes)?;
+        let archive = SafeTensors::deserialize(bytes)?;
         let (d, i, e) = (
             config.hidden_size,
             config.intermediate_size,
             config.num_local_experts,
         );
+        let k = config.num_experts_per_tok;
         let kv = d / config.num_attention_heads * config.num_key_value_heads;
         let mut layers = Vec::with_capacity(config.num_hidden_layers);
         for index in 0..config.num_hidden_layers {
             let name = |suffix: &str| format!("model.layers.{index}.{suffix}");
             let get = |suffix: &str, shape: &[usize]| float_tensor(&archive, &name(suffix), shape);
-            let moe = moe_layer_from_linear(
-                &get("block_sparse_moe.router.layer.weight", &[e, d])?,
-                &get("block_sparse_moe.input_linear.weight", &[e, 2 * i, d])?,
-                &get("block_sparse_moe.output_linear.weight", &[e, d, i])?,
-                (e, d, i, config.num_experts_per_tok),
+            let weights =
+                |suffix: &str, shape: &[usize]| matrix(&archive, &name(suffix), shape, mapped);
+            let (router, input, output) = (
+                "block_sparse_moe.router.layer.weight",
+                "block_sparse_moe.input_linear.weight",
+                "block_sparse_moe.output_linear.weight",
             );
+            let moe = if mapped {
+                Moe::Mapped(MappedMoe {
+                    router: weights(router, &[e, d])?,
+                    input: weights(input, &[e, 2 * i, d])?,
+                    output: weights(output, &[e, d, i])?,
+                    experts: e,
+                    dim: d,
+                    hidden: i,
+                    k,
+                })
+            } else {
+                Moe::Dense(moe_layer_from_linear(
+                    &get(router, &[e, d])?,
+                    &get(input, &[e, 2 * i, d])?,
+                    &get(output, &[e, d, i])?,
+                    (e, d, i, k),
+                ))
+            };
             layers.push(DecoderLayer {
                 input_norm: get("input_layernorm.weight", &[d])?,
                 post_norm: get("post_attention_layernorm.weight", &[d])?,
-                q: get("self_attn.q_proj.weight", &[d, d])?,
-                k: get("self_attn.k_proj.weight", &[kv, d])?,
-                v: get("self_attn.v_proj.weight", &[kv, d])?,
-                o: get("self_attn.o_proj.weight", &[d, d])?,
+                q: weights("self_attn.q_proj.weight", &[d, d])?,
+                k: weights("self_attn.k_proj.weight", &[kv, d])?,
+                v: weights("self_attn.v_proj.weight", &[kv, d])?,
+                o: weights("self_attn.o_proj.weight", &[d, d])?,
                 moe,
             });
         }
         Ok(Self {
-            embed: float_tensor(
+            embed: matrix(
                 &archive,
                 "model.embed_tokens.weight",
                 &[config.vocab_size, d],
+                mapped,
             )?,
             norm: float_tensor(&archive, "model.norm.weight", &[d])?,
             layers,
             config,
         })
     }
+}
+
+/// Dot product of bfloat16 weights with float32 values.
+fn dot_bf16(weights: &[u8], x: &[f32]) -> f32 {
+    let mut lanes = [0.0f32; 8];
+    let (w_chunks, x_chunks) = (weights.chunks_exact(16), x.chunks_exact(8));
+    let tail: f32 = w_chunks
+        .remainder()
+        .chunks_exact(2)
+        .zip(x_chunks.remainder())
+        .map(|(w, x)| bf16_to_f32(w) * x)
+        .sum();
+    for (w, x) in w_chunks.zip(x_chunks) {
+        for lane in 0..8 {
+            lanes[lane] += bf16_to_f32(&w[2 * lane..]) * x[lane];
+        }
+    }
+    lanes.iter().sum::<f32>() + tail
 }
 
 fn dot(a: &[f32], b: &[f32]) -> f32 {
@@ -263,13 +602,6 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
         }
     }
     lanes.iter().sum::<f32>() + tail
-}
-
-/// `x [rows, input] @ weight[out, input]^T`, the `nn.Linear` convention without bias.
-fn linear(weight: &[f32], x: &[f32], input: usize) -> Vec<f32> {
-    x.chunks_exact(input)
-        .flat_map(|row| weight.chunks_exact(input).map(move |w| dot(w, row)))
-        .collect()
 }
 
 fn rms_norm(x: &[f32], weight: &[f32], eps: f32) -> Vec<f32> {
@@ -316,9 +648,9 @@ fn attention(
     let kv_heads = config.num_key_value_heads;
     let kv_dim = kv_heads * head_dim;
     let rows = x.len() / dim;
-    let mut q = linear(&layer.q, x, dim);
-    let mut k = linear(&layer.k, x, dim);
-    let v = linear(&layer.v, x, dim);
+    let mut q = layer.q.linear(x, dim);
+    let mut k = layer.k.linear(x, dim);
+    let v = layer.v.linear(x, dim);
     for row in 0..rows {
         for head in q[row * dim..(row + 1) * dim].chunks_exact_mut(head_dim) {
             rotate(head, start + row, config.rope_theta);
@@ -354,7 +686,7 @@ fn attention(
             }
         }
     }
-    linear(&layer.o, &mixed, dim)
+    layer.o.linear(&mixed, dim)
 }
 
 /// One MoE block evaluation and what it cost.
@@ -374,9 +706,31 @@ fn run_moe(
     args: &Args,
     context: &mut MLContext,
     strategy: &str,
-    layer: &MoeLayer,
+    moe: &Moe,
     x: &[f32],
 ) -> Result<MoeRun> {
+    let layer = match moe {
+        Moe::Dense(layer) => layer,
+        Moe::Mapped(mapped) => {
+            ensure!(
+                strategy == KERNEL,
+                "--weights mapped runs the mapped kernel only, not {strategy}"
+            );
+            let start = Instant::now();
+            let (y, routing, experts_executed) = mapped.run(x);
+            return Ok(MoeRun {
+                y,
+                rows_computed: routing.ids.len(),
+                routing,
+                build_us: 0.0,
+                step_us: start.elapsed().as_secs_f64() * 1e6,
+                meter: Meter::default(),
+                experts_executed,
+                passes: 1,
+                weight_bytes_materialized_if_copied: 0,
+            });
+        }
+    };
     let tokens = x.len() / layer.dim;
     let bucket = graphs::balanced_bucket(tokens, layer.k, layer.experts, args.bucket_slack);
     if strategy == KERNEL {
@@ -436,25 +790,37 @@ struct TraceBlock {
 
 struct Trace<'a> {
     archive: SafeTensors<'a>,
-    prompt: Vec<i32>,
-    generated: Vec<i32>,
+    /// Prompt and reference token ids of each chat turn; a later prompt holds the whole
+    /// conversation so far.
+    turns: Vec<(Vec<i32>, Vec<i32>)>,
+    /// Next-token logits of the first turn, one row per generated token.
     step_logits: Vec<f32>,
 }
 
 impl<'a> Trace<'a> {
     fn open(bytes: &'a [u8], config: &Config) -> Result<Self> {
         let archive = SafeTensors::deserialize(bytes)?;
-        let prompt = int_tensor(&archive, "prompt_ids")?.1;
-        let generated = int_tensor(&archive, "generated_ids")?.1;
+        let mut turns = Vec::new();
+        while let Ok((_, prompt)) = int_tensor(&archive, &format!("turn{}.prompt_ids", turns.len()))
+        {
+            let name = format!("turn{}.generated_ids", turns.len());
+            turns.push((prompt, int_tensor(&archive, &name)?.1));
+        }
+        if turns.is_empty() {
+            // Single-turn traces of the first script version.
+            turns.push((
+                int_tensor(&archive, "prompt_ids")?.1,
+                int_tensor(&archive, "generated_ids")?.1,
+            ));
+        }
         let step_logits = float_tensor(
             &archive,
             "step_logits",
-            &[generated.len(), config.vocab_size],
+            &[turns[0].1.len(), config.vocab_size],
         )?;
         Ok(Self {
             archive,
-            prompt,
-            generated,
+            turns,
             step_logits,
         })
     }
@@ -495,10 +861,10 @@ fn sorted(ids: &[i32]) -> Vec<i32> {
     ids
 }
 
-fn check_block(layer: &MoeLayer, x: &[f32], run: &MoeRun, reference: &TraceBlock) -> BlockCheck {
-    let (dim, k, experts) = (layer.dim, layer.k, layer.experts);
+fn check_block(moe: &Moe, x: &[f32], run: &MoeRun, reference: &TraceBlock) -> BlockCheck {
+    let (experts, dim, _, k) = moe.shape();
     let tokens = x.len() / dim;
-    let logits = layer.logits(x);
+    let logits = moe.logits(x);
     let scale = reference.y.iter().fold(0.0f32, |m, v| m.max(v.abs()));
     let mut check = BlockCheck {
         tokens,
@@ -582,7 +948,8 @@ impl Summary {
         }
     }
 
-    fn add(&mut self, layer: &MoeLayer, run: &MoeRun, check: &BlockCheck) {
+    fn add(&mut self, moe: &Moe, run: &MoeRun, check: &BlockCheck) {
+        let (experts, _, _, k) = moe.shape();
         self.blocks += 1;
         self.tokens += check.tokens;
         self.id_mismatch_tokens += check.id_mismatch_tokens;
@@ -590,12 +957,12 @@ impl Summary {
         self.min_selection_margin = self.min_selection_margin.min(check.min_margin);
         self.max_relative_error = self.max_relative_error.max(check.relative_error);
         self.max_weight_error = self.max_weight_error.max(check.weight_error);
-        self.experts_available += layer.experts;
+        self.experts_available += experts;
         self.experts_executed += run.experts_executed;
         self.expert_rows_computed += run.rows_computed;
-        self.expert_rows_needed += check.tokens * layer.k;
+        self.expert_rows_needed += check.tokens * k;
         self.passes += run.passes;
-        let load = run.routing.counts(layer.experts).into_iter().max();
+        let load = run.routing.counts(experts).into_iter().max();
         self.largest_expert_load = self.largest_expert_load.max(load.unwrap_or(0));
         self.dispatches += run.meter.dispatches;
         self.sync_points += run.meter.sync_points;
@@ -662,36 +1029,65 @@ fn replay(
     Ok(summaries)
 }
 
+/// One chat turn of the generation.
 #[derive(Serialize, Debug, Clone)]
-struct Generation {
-    strategy: String,
+struct Turn {
+    /// Tokens of the whole conversation up to this turn's generation prompt.
     prompt_tokens: usize,
+    /// Leading prompt tokens whose keys and values were already cached.
+    reused_tokens: usize,
     generated_ids: Vec<i32>,
     reference_ids: Vec<i32>,
     tokens_match: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     generated_text: Option<String>,
-    /// Largest absolute next-token logit difference from the trace, per step.
-    logit_max_abs_error: Vec<f32>,
-    /// Wall time of the prompt pass, including host attention and per-block graph builds.
-    prefill_wall_ms: f64,
+    /// Wall time to the first token: the pass over the new prompt tokens, including host
+    /// attention and per-block graph builds.
+    first_token_wall_ms: f64,
     /// Wall time per decode step, including host attention and per-block graph builds.
     decode_wall_ms_per_token: f64,
+    /// Memory when the first token is known; its peak covers the prompt pass.
+    memory_first_token: Memory,
+    /// Memory when the last token is known; its peak covers the decode steps.
+    memory_last_token: Memory,
+    /// Key and value bytes held at the end of the turn; what a state round trip through
+    /// the host would move per step.
+    kv_cache_bytes: usize,
+}
+
+#[derive(Serialize, Debug, Clone)]
+struct Generation {
+    strategy: String,
+    tokens_match: bool,
+    turns: Vec<Turn>,
+    /// Largest absolute next-token logit difference from the trace, per step of turn 0.
+    logit_max_abs_error: Vec<f32>,
     /// Key and value bytes appended per decode step across all layers.
     kv_append_bytes_per_step: usize,
-    /// Key and value bytes held at the end; what a non-aliased state round trip would move.
-    kv_cache_bytes_at_end: usize,
+    /// Block agreement with the trace over the first turn.
     prefill: Summary,
     decode: Summary,
 }
 
 struct Decoder<'m> {
-    model: &'m Granite,
+    model: &'m Granite<'m>,
     caches: Vec<KvCache>,
-    position: usize,
+    /// Tokens whose keys and values are cached, in order.
+    cached: Vec<i32>,
 }
 
 impl Decoder<'_> {
+    /// Keeps the cache of the first `tokens` positions and drops the rest.
+    fn truncate(&mut self, tokens: usize) {
+        let config = &self.model.config;
+        let row = config.hidden_size / config.num_attention_heads * config.num_key_value_heads;
+        for cache in &mut self.caches {
+            cache.keys.truncate(tokens * row);
+            cache.values.truncate(tokens * row);
+        }
+        self.cached.truncate(tokens);
+    }
+
     /// Runs new tokens through the decoder and returns the next-token logits.
     fn forward(
         &mut self,
@@ -706,11 +1102,8 @@ impl Decoder<'_> {
         let dim = config.hidden_size;
         let mut hidden: Vec<f32> = tokens
             .iter()
-            .flat_map(|&token| {
-                self.model.embed[token as usize * dim..][..dim]
-                    .iter()
-                    .map(|v| v * config.embedding_multiplier)
-            })
+            .flat_map(|&token| self.model.embed.row(token as usize, dim))
+            .map(|v| v * config.embedding_multiplier)
             .collect();
         for (index, layer) in self.model.layers.iter().enumerate() {
             let normed = rms_norm(&hidden, &layer.input_norm, config.rms_norm_eps);
@@ -719,7 +1112,7 @@ impl Decoder<'_> {
                 layer,
                 &mut self.caches[index],
                 &normed,
-                self.position,
+                self.cached.len(),
             );
             for (h, a) in hidden.iter_mut().zip(&attended) {
                 *h += a * config.residual_multiplier;
@@ -739,13 +1132,13 @@ impl Decoder<'_> {
                 *h += m * config.residual_multiplier;
             }
         }
-        self.position += tokens.len();
+        self.cached.extend_from_slice(tokens);
         let last = rms_norm(
             &hidden[hidden.len() - dim..],
             &self.model.norm,
             config.rms_norm_eps,
         );
-        let mut logits = linear(&self.model.embed, &last, dim);
+        let mut logits = self.model.embed.linear(&last, dim);
         logits.iter_mut().for_each(|v| *v /= config.logits_scaling);
         Ok(logits)
     }
@@ -759,7 +1152,7 @@ fn argmax(values: &[f32]) -> usize {
         .map_or(0, |(index, _)| index)
 }
 
-/// Best-effort text of byte-level BPE token ids from `tokenizer.json`, for display only.
+/// Text of byte-level BPE token ids from `tokenizer.json`, for display only.
 fn decode_text(dir: &Path, ids: &[i32]) -> Option<String> {
     let tokenizer: Value =
         serde_json::from_slice(&std::fs::read(dir.join("tokenizer.json")).ok()?).ok()?;
@@ -768,11 +1161,20 @@ fn decode_text(dir: &Path, ids: &[i32]) -> Option<String> {
         .iter()
         .filter_map(|(token, id)| Some((id.as_i64()?, token.as_str())))
         .collect();
-    let text: String = ids
+    let tokens = ids
         .iter()
-        .map(|id| by_id.get(&i64::from(*id)).copied().unwrap_or("?"))
+        .map(|id| by_id.get(&i64::from(*id)).copied().unwrap_or("?"));
+    Some(bytes_of_byte_level(tokens))
+}
+
+/// Byte-level BPE spells each byte as one character: itself where printable, otherwise
+/// the character 256 code points above it.
+fn bytes_of_byte_level<'a>(tokens: impl Iterator<Item = &'a str>) -> String {
+    let bytes: Vec<u8> = tokens
+        .flat_map(str::chars)
+        .map(|c| (c as u32 % 256) as u8)
         .collect();
-    Some(text.replace('\u{120}', " ").replace('\u{10a}', "\n"))
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 fn generate(
@@ -786,67 +1188,95 @@ fn generate(
     let mut decoder = Decoder {
         model,
         caches: model.layers.iter().map(|_| KvCache::default()).collect(),
-        position: 0,
+        cached: Vec::new(),
     };
-    let mut prefill = Summary::new(strategy, "generate-prefill");
-    let mut decode = Summary::new(strategy, "generate-decode");
-    let mut generated = Vec::new();
-    let mut logit_errors = Vec::new();
-    let start = Instant::now();
-    let mut logits = decoder.forward(
-        args,
-        context,
-        strategy,
-        &trace.prompt,
-        Some((trace, 0)),
-        &mut prefill,
-    )?;
-    let prefill_wall_ms = start.elapsed().as_secs_f64() * 1e3;
-    let start = Instant::now();
-    for step in 0..trace.generated.len() {
-        let expected = &trace.step_logits[step * config.vocab_size..][..config.vocab_size];
-        logit_errors.push(
-            logits
-                .iter()
-                .zip(expected)
-                .fold(0.0f32, |m, (a, b)| m.max((a - b).abs())),
-        );
-        let token = argmax(&logits) as i32;
-        generated.push(token);
-        eprintln!(
-            "token {step}: {token} (reference {})",
-            trace.generated[step]
-        );
-        if step + 1 < trace.generated.len() {
-            // The trace holds one decode call per generated token but the last.
-            logits = decoder.forward(
-                args,
-                context,
-                strategy,
-                &[token],
-                Some((trace, step + 1)),
-                &mut decode,
-            )?;
-        }
-    }
-    let decode_steps = trace.generated.len().saturating_sub(1).max(1);
     let kv_row = 2
         * size_of::<f32>()
         * config.num_key_value_heads
         * (config.hidden_size / config.num_attention_heads)
         * config.num_hidden_layers;
+    let mut prefill = Summary::new(strategy, "generate-prefill");
+    let mut decode = Summary::new(strategy, "generate-decode");
+    let mut logit_errors = Vec::new();
+    let mut turns = Vec::new();
+    sample_memory();
+    for (turn, (prompt, expected_ids)) in trace.turns.iter().enumerate() {
+        // Only the first turn has per-block and per-step reference values.
+        let traced = |call: usize| (turn == 0).then_some((trace, call));
+        let reused = decoder
+            .cached
+            .iter()
+            .zip(prompt)
+            .take_while(|(a, b)| a == b)
+            .count()
+            // The last prompt token must run to produce logits.
+            .min(prompt.len() - 1);
+        decoder.truncate(reused);
+        let start = Instant::now();
+        let mut logits = decoder.forward(
+            args,
+            context,
+            strategy,
+            &prompt[reused..],
+            traced(0),
+            &mut prefill,
+        )?;
+        let first_token_wall_ms = start.elapsed().as_secs_f64() * 1e3;
+        let memory_first_token = sample_memory();
+        let start = Instant::now();
+        let mut generated = Vec::new();
+        for step in 0..expected_ids.len() {
+            if turn == 0 {
+                let expected = &trace.step_logits[step * config.vocab_size..][..config.vocab_size];
+                logit_errors.push(
+                    logits
+                        .iter()
+                        .zip(expected)
+                        .fold(0.0f32, |m, (a, b)| m.max((a - b).abs())),
+                );
+            }
+            let token = argmax(&logits) as i32;
+            generated.push(token);
+            if step + 1 < expected_ids.len() {
+                // The trace holds one decode call per generated token but the last.
+                logits = decoder.forward(
+                    args,
+                    context,
+                    strategy,
+                    &[token],
+                    traced(step + 1),
+                    &mut decode,
+                )?;
+            }
+        }
+        let decode_steps = expected_ids.len().saturating_sub(1).max(1);
+        let report = Turn {
+            prompt_tokens: prompt.len(),
+            reused_tokens: reused,
+            tokens_match: &generated == expected_ids,
+            generated_text: decode_text(&args.model_dir, &generated),
+            generated_ids: generated,
+            reference_ids: expected_ids.clone(),
+            first_token_wall_ms,
+            decode_wall_ms_per_token: start.elapsed().as_secs_f64() * 1e3 / decode_steps as f64,
+            memory_first_token,
+            memory_last_token: sample_memory(),
+            kv_cache_bytes: kv_row * decoder.cached.len(),
+        };
+        eprintln!(
+            "turn {turn}: {} prompt tokens ({reused} cached), {} generated, tokens match: {}",
+            report.prompt_tokens,
+            report.generated_ids.len(),
+            report.tokens_match
+        );
+        turns.push(report);
+    }
     Ok(Generation {
         strategy: strategy.to_string(),
-        prompt_tokens: trace.prompt.len(),
-        tokens_match: generated == trace.generated,
-        generated_text: decode_text(&args.model_dir, &generated),
-        generated_ids: generated,
-        reference_ids: trace.generated.clone(),
+        tokens_match: turns.iter().all(|turn| turn.tokens_match),
+        turns,
         logit_max_abs_error: logit_errors,
-        prefill_wall_ms,
-        decode_wall_ms_per_token: start.elapsed().as_secs_f64() * 1e3 / decode_steps as f64,
         kv_append_bytes_per_step: kv_row,
-        kv_cache_bytes_at_end: kv_row * decoder.position,
         prefill,
         decode,
     })
@@ -892,13 +1322,22 @@ fn print_summary(summaries: &[&Summary]) {
     );
 }
 
+fn megabytes(bytes: u64) -> f64 {
+    bytes as f64 / 1e6
+}
+
 fn run(args: &Args) -> Result<Value> {
+    let mapped = match args.weights.as_str() {
+        "f32" => false,
+        "mapped" => true,
+        other => bail!("unknown --weights {other}"),
+    };
     let start = Instant::now();
-    let model = Granite::load(&args.model_dir)?;
-    eprintln!(
-        "loaded checkpoint in {:.1} s",
-        start.elapsed().as_secs_f64()
-    );
+    let checkpoint = FileMap::open(&args.model_dir.join("model.safetensors"))?;
+    let model = Granite::load(&args.model_dir, checkpoint.bytes(), mapped)?;
+    let load_seconds = start.elapsed().as_secs_f64();
+    let memory_after_load = sample_memory();
+    eprintln!("loaded checkpoint in {load_seconds:.1} s");
     let trace_bytes = std::fs::read(&args.trace).context("reading the trace")?;
     let trace = Trace::open(&trace_bytes, &model.config)?;
     let mut context = graphs::create_context(&args.backend, args.accelerated)?;
@@ -913,17 +1352,35 @@ fn run(args: &Args) -> Result<Value> {
         rows.extend([&generation.prefill, &generation.decode]);
     }
     print_summary(&rows);
-    if let Some(generation) = &generation {
+    println!(
+        "memory MB (resident / private / peak): after load {:.0} / {:.0} / {:.0}",
+        megabytes(memory_after_load.resident_bytes),
+        megabytes(memory_after_load.private_bytes),
+        megabytes(memory_after_load.peak_bytes)
+    );
+    for (index, turn) in generation.iter().flat_map(|g| g.turns.iter().enumerate()) {
+        let memory = |m: &Memory| {
+            format!(
+                "{:.0} / {:.0} / {:.0}",
+                megabytes(m.resident_bytes),
+                megabytes(m.private_bytes),
+                megabytes(m.peak_bytes)
+            )
+        };
         println!(
-            "generated {:?} {}; reference {:?}; tokens match: {}",
-            generation.generated_ids,
-            generation
-                .generated_text
+            "turn {index}: {} prompt tokens ({} cached), first token {:.0} ms [{}], {} tokens at {:.0} ms each [{}], match: {}{}",
+            turn.prompt_tokens,
+            turn.reused_tokens,
+            turn.first_token_wall_ms,
+            memory(&turn.memory_first_token),
+            turn.generated_ids.len(),
+            turn.decode_wall_ms_per_token,
+            memory(&turn.memory_last_token),
+            turn.tokens_match,
+            turn.generated_text
                 .as_ref()
-                .map(|text| format!("{text:?}"))
+                .map(|text| format!("\n  {text:?}"))
                 .unwrap_or_default(),
-            generation.reference_ids,
-            generation.tokens_match
         );
     }
     let config = &model.config;
@@ -936,6 +1393,9 @@ fn run(args: &Args) -> Result<Value> {
         "debug_build": cfg!(debug_assertions),
         "near_tie_margin": NEAR_TIE,
         "tolerance": TOLERANCE,
+        "weights": args.weights,
+        "load_seconds": load_seconds,
+        "memory_after_load": memory_after_load,
         "model": {
             "layers": config.num_hidden_layers,
             "dim": config.hidden_size,
@@ -985,6 +1445,9 @@ mod tests {
         let layer = moe_layer_from_linear(&router, &input, &output, (experts, dim, hidden, k));
         let x = [0.5f32, -1.0, 2.0];
         // nn.Linear semantics computed directly on the [out, in] matrices.
+        let linear = |weights: &[f32], x: &[f32], input: usize| {
+            Matrix::F32(weights.to_vec()).linear(x, input)
+        };
         let logits = linear(&router, &x, dim);
         for (ours, theirs) in layer.logits(&x).iter().zip(&logits) {
             assert!((ours - theirs).abs() < 1e-6);
@@ -1028,7 +1491,7 @@ mod tests {
 
     #[test]
     fn near_tie_mismatch_is_explained_and_other_mismatch_is_not() {
-        let layer = MoeLayer {
+        let layer = Moe::Dense(MoeLayer {
             dim: 2,
             hidden: 1,
             experts: 3,
@@ -1039,7 +1502,7 @@ mod tests {
             gate: vec![0.0; 6],
             up: vec![0.0; 6],
             down: vec![0.0; 6],
-        };
+        });
         let x = [1.0f32, 0.0, 0.0, 1.0];
         let run = |ids: Vec<i32>| MoeRun {
             y: vec![0.0; 4],
@@ -1072,5 +1535,70 @@ mod tests {
             (wrong.id_mismatch_tokens, wrong.unexplained_mismatch_tokens),
             (1, 1)
         );
+    }
+
+    #[test]
+    fn mapped_kernel_matches_the_dense_reference_on_the_same_bfloat16_weights() {
+        let (experts, dim, hidden, k, tokens) = (5, 12, 7, 2, 9);
+        let mut rng = model::Rng::new(11);
+        // Values representable in bfloat16, as bytes and as the float32 they widen to.
+        let mut tensor = |len: usize| {
+            let bytes: Vec<u8> = rng
+                .fill(len, 1.0)
+                .iter()
+                .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
+                .collect();
+            let values: Vec<f32> = bytes.chunks_exact(2).map(bf16_to_f32).collect();
+            (bytes, values)
+        };
+        let (router_bytes, router) = tensor(experts * dim);
+        let (input_bytes, input) = tensor(experts * 2 * hidden * dim);
+        let (output_bytes, output) = tensor(experts * dim * hidden);
+        let x = model::Rng::new(3).fill(tokens * dim, 1.0);
+
+        let dense = moe_layer_from_linear(&router, &input, &output, (experts, dim, hidden, k));
+        let routing = dense.route(&x);
+        let expected = dense.reference(&x, &routing);
+        let mapped = MappedMoe {
+            router: Matrix::Bf16(&router_bytes),
+            input: Matrix::Bf16(&input_bytes),
+            output: Matrix::Bf16(&output_bytes),
+            experts,
+            dim,
+            hidden,
+            k,
+        };
+        let (y, mapped_routing, executed) = mapped.run(&x);
+        assert_eq!(mapped_routing.ids, routing.ids);
+        assert_eq!(executed, routing.distinct_experts(experts));
+        let (error, scale) = model::max_abs_error(&y, &expected);
+        assert!(error <= 1e-5 * scale.max(1.0), "{error} at scale {scale}");
+        for (a, b) in mapped_routing.weights.iter().zip(&routing.weights) {
+            assert!((a - b).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn a_later_turn_reuses_the_cached_prefix_only() {
+        let cached = [1, 2, 3, 4];
+        let prefix = |prompt: &[i32]| {
+            cached
+                .iter()
+                .zip(prompt)
+                .take_while(|(a, b)| a == b)
+                .count()
+                .min(prompt.len() - 1)
+        };
+        assert_eq!(prefix(&[1, 2, 3, 4, 5, 6]), 4);
+        assert_eq!(prefix(&[1, 2, 9, 4]), 2);
+        // An identical prompt still runs its last token to produce logits.
+        assert_eq!(prefix(&[1, 2, 3, 4]), 3);
+    }
+
+    #[test]
+    fn byte_level_tokens_decode_to_utf8() {
+        // "\u{120}" is a space, "\u{c3}\u{a9}" the two bytes of e-acute.
+        let text = bytes_of_byte_level(["\u{120}Mus", "\u{c3}\u{a9}", "e"].into_iter());
+        assert_eq!(text, " Mus\u{e9}e");
     }
 }

@@ -209,7 +209,8 @@ expert ids and routing weights.
 
 ```bash
 pip install torch transformers safetensors
-python scripts/moe_granite_reference_trace.py <model-dir> <trace-dir> 8 "What is the capital of France?"
+python scripts/moe_granite_reference_trace.py <model-dir> <trace-dir> 48 \
+    "What is the capital of France?" "And what river runs through it?"
 make benchmark-moe-granite MOE_BACKEND=onnx MOE_GRANITE_DIR=<model-dir> \
     MOE_GRANITE_TRACE=<trace-dir>/granite_trace.safetensors
 make benchmark-moe-granite MOE_BACKEND=coreml MOE_GRANITE_DIR=<model-dir> \
@@ -228,14 +229,37 @@ the model repository. Two phases run:
   plain Rust; every MoE block goes through the chosen strategy. The generated token ids must
   equal the trace.
 
+Each prompt after the first is a further user turn of one conversation. The first turn is
+traced block by block; later turns are checked on their token ids, and the decoder keeps the
+keys and values of the token prefix it has already seen.
+
 Router logits of a real model come close to ties at the selection edge, and the draft leaves
 tie order to the implementation. A token whose expert set differs from the trace is counted
 with its selection margin: below the near-tie margin it is reported, not failed. The summary
 also gives the largest number of tokens one expert received in a block, the passes the static
 buckets of the split strategy needed, and the key and value bytes appended per decode step.
 Graph strategies are built per block and dropped, so `step_ms` excludes the build and the
-whole-run wall times include it. The model weights need several gigabytes of memory as
-float32.
+whole-run wall times include it.
+
+`--weights` selects how the weights are held:
+
+- `f32` (default) widens every tensor to float32, which the graph strategies need for their
+  constants. The process then holds the whole model as float32.
+- `mapped` leaves the checkpoint as bfloat16 in a read-only file mapping and runs a routed
+  kernel directly on it (`--replay kernel --generate kernel` only). Nothing is converted or
+  copied at load; the process allocates activations and the key/value cache.
+
+Memory is sampled after the load and at the first and last token of every turn: resident
+bytes, private bytes (anonymous memory on Linux, the physical footprint on Apple platforms)
+and the peak. On Linux the peak restarts at every sample, so each one covers its own phase;
+on Apple platforms it is the lifetime peak. Touched pages of the mapping count as resident
+but not as private.
+
+`scripts/moe_granite_quantization_sweep.py <model-dir> <out.json> <new-tokens>` rounds the
+expert, attention, embedding and router weights to float16 or to integers per row or per
+block and reports, against the float32 model, next-token agreement, KL divergence, the overlap
+of the selected expert sets and how long greedy decoding stays identical. It rounds to
+nearest without calibration, so it bounds the cost of a storage format rather than tuning one.
 
 ### CoreML KV-cache benchmark
 
