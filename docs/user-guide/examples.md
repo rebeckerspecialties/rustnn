@@ -198,6 +198,45 @@ Burn CPU is a reference interpreter: keep `--dim`, `--hidden` and `--tokens` sma
 `softmax-then-topk-renormalized`). The process exits with an error when a strategy is
 incorrect; a strategy a backend cannot build is reported as failed with its error.
 
+#### A published MoE checkpoint
+
+`examples/moe_granite.rs` runs the same kernels and graph strategies on the weights of
+`ibm-granite/granite-3.1-1b-a400m-instruct` (`GraniteMoeForCausalLM`: stacked expert
+weights, `topk` on the raw router logits, softmax over the selected logits). The reference is
+a float32 PyTorch trace written by `scripts/moe_granite_reference_trace.py`: prompt and greedy
+token ids, next-token logits, and for every forward call and layer the MoE block input, output,
+expert ids and routing weights.
+
+```bash
+pip install torch transformers safetensors
+python scripts/moe_granite_reference_trace.py <model-dir> <trace-dir> 8 "What is the capital of France?"
+make benchmark-moe-granite MOE_BACKEND=onnx MOE_GRANITE_DIR=<model-dir> \
+    MOE_GRANITE_TRACE=<trace-dir>/granite_trace.safetensors
+make benchmark-moe-granite MOE_BACKEND=coreml MOE_GRANITE_DIR=<model-dir> \
+    MOE_GRANITE_TRACE=<trace-dir>/granite_trace.safetensors \
+    MOE_ARGS="--accelerated --generate graph-gather-matmul --json target/moe-granite-coreml.json"
+```
+
+`<model-dir>` holds `config.json`, `model.safetensors` and optionally `tokenizer.json` from
+the model repository. Two phases run:
+
+- **replay** (`--replay`, `--replay-layers`): each layer's traced MoE input goes through each
+  strategy, once for the prompt and once for a decode step. Expert sets must equal the trace
+  and block outputs must match it.
+- **generate** (`--generate kernel|graph-...|none`): the whole decoder runs greedily from the
+  traced prompt. Embedding, RMS norm, rotary grouped-query attention and the KV cache are
+  plain Rust; every MoE block goes through the chosen strategy. The generated token ids must
+  equal the trace.
+
+Router logits of a real model come close to ties at the selection edge, and the draft leaves
+tie order to the implementation. A token whose expert set differs from the trace is counted
+with its selection margin: below the near-tie margin it is reported, not failed. The summary
+also gives the largest number of tokens one expert received in a block, the passes the static
+buckets of the split strategy needed, and the key and value bytes appended per decode step.
+Graph strategies are built per block and dropped, so `step_ms` excludes the build and the
+whole-run wall times include it. The model weights need several gigabytes of memory as
+float32.
+
 ### CoreML KV-cache benchmark
 
 `examples/coreml_kv_benchmark.rs` compares the byte-buffer reference path (`baseline`),

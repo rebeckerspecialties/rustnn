@@ -61,7 +61,8 @@ Use the Makefile targets; they set feature flags and environment variables consi
 | `trtxruntime-download` | Fetch the pinned TensorRT-RTX SDK into `target/tensorrt-rtx`; `test-wpt-trtx` configures its build and runtime paths |
 | `benchmark-coreml-kv` | Self-contained attention/cache comparison; optionally set `COREML_KV_CONFIG` for an external model/reference fixture; see [Examples](../user-guide/examples.md#coreml-kv-cache-benchmark) |
 | `benchmark-moe` | Routed mixture-of-experts layer on `topK`: execution strategies against a scalar reference, with host traffic counters; `MOE_BACKEND=auto|burn-cpu|onnx|coreml|litert|trtx`, extra flags in `MOE_ARGS`; see [Examples](../user-guide/examples.md#routed-mixture-of-experts-layer) |
-| `test-moe-benchmark` | Correctness, routing and counter regressions of that example on Burn CPU |
+| `benchmark-moe-granite` | A GraniteMoe checkpoint through the same strategies, checked against a PyTorch trace: per-layer expert ids, block outputs and greedy tokens; needs `MOE_GRANITE_DIR` and `MOE_GRANITE_TRACE`; see [Examples](../user-guide/examples.md#a-published-moe-checkpoint) |
+| `test-moe-benchmark` | Correctness, routing and counter regressions of both MoE examples on Burn CPU, without a checkpoint |
 | `test-coreml-kv-benchmark` | Oracle and cache-content regressions for all storage modes, without external fixtures; run in macOS CI |
 | `build-coreml`, `test-coreml` | Build all targets; run library and ordinary integration tests, including execution. `COREML_FEATURES=coreml-runtime` also checks the build without dynamic inputs |
 | `test-coreml-gather` | Focused active-dimension gather regressions, including scalar indices; `TEST_FILTER` selects a test |

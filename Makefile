@@ -274,6 +274,13 @@ benchmark-moe:
 .PHONY: test-moe-benchmark
 test-moe-benchmark:
 	$(CARGO) test --example moe_routed_layer
+	$(CARGO) test --example moe_granite
+
+.PHONY: benchmark-moe-granite
+benchmark-moe-granite:
+	@test -n "$(MOE_GRANITE_DIR)" || (echo "set MOE_GRANITE_DIR to the checkpoint directory"; exit 1)
+	@test -n "$(MOE_GRANITE_TRACE)" || (echo "set MOE_GRANITE_TRACE to granite_trace.safetensors"; exit 1)
+	$(MOE_ENV_$(MOE_BACKEND)) CARGO_PROFILE_RELEASE_LTO=false $(CARGO) run --release $(MOE_FEATURES_$(MOE_BACKEND)) --example moe_granite -- --backend $(MOE_BACKEND) --model-dir $(MOE_GRANITE_DIR) --trace $(MOE_GRANITE_TRACE) $(MOE_ARGS)
 
 .PHONY: test-coreml-kv-benchmark
 test-coreml-kv-benchmark:
@@ -563,6 +570,7 @@ help:
 	@echo ""
 	@echo "CoreML Conversion:"
 	@echo "  benchmark-moe      - Routed MoE layer strategies on topK (MOE_BACKEND=..., MOE_ARGS=...)"
+	@echo "  benchmark-moe-granite - GraniteMoe checkpoint through those strategies (MOE_GRANITE_DIR=..., MOE_GRANITE_TRACE=...)"
 	@echo "  benchmark-coreml-kv - Measure KV-cache reuse with COREML_KV_CONFIG=..."
 	@echo "  build-coreml       - Build all targets with CoreML and dynamic inputs (macOS)"
 	@echo "  test-coreml        - Run CoreML unit/integration tests (optional TEST_FILTER=triangular)"

@@ -16,10 +16,11 @@
 //! Router, topK and routing weights always stay in the graph. [`Meter`] counts what
 //! crosses the host boundary; nothing here can see copies inside a backend or driver.
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
+use rustnn::backend_selection::Backend;
 use rustnn::mlcontext::{
-    MLContext, MLGraph, MLGraphBuilder, MLNamedOperands, MLNamedTensors, MLOperand,
-    MLOperandDescriptor, MLTensor, MLTensorDescriptor,
+    MLContext, MLContextOptions, MLGraph, MLGraphBuilder, MLNamedOperands, MLNamedTensors,
+    MLOperand, MLOperandDescriptor, MLPowerPreference, MLTensor, MLTensorDescriptor,
 };
 use rustnn::operator_enums::MLOperandDataType;
 use rustnn::operator_options::{MLDimension, MLGatherOptions, MLReduceOptions, MLTransposeOptions};
@@ -589,4 +590,51 @@ impl Strategy for SplitGrouped<'_> {
             passes: self.last_passes,
         }
     }
+}
+
+/// Names accepted by [`build`], in report order.
+pub const GRAPH_STRATEGIES: [&str; 3] = [
+    "graph-dense-all",
+    "graph-gather-matmul",
+    "graph-split-grouped",
+];
+
+/// Builds one graph strategy by name; `bucket` only matters to the split strategy.
+pub fn build<'context>(
+    name: &str,
+    context: &mut MLContext<'context>,
+    layer: &MoeLayer,
+    tokens: usize,
+    bucket: usize,
+) -> Result<Box<dyn Strategy + 'context>> {
+    Ok(match name {
+        "graph-dense-all" => Box::new(DenseAll::new(context, layer, tokens)?),
+        "graph-gather-matmul" => Box::new(GatherMatmul::new(context, layer, tokens)?),
+        "graph-split-grouped" => Box::new(SplitGrouped::new(context, layer, tokens, bucket)?),
+        other => bail!("unknown graph strategy {other}"),
+    })
+}
+
+/// Bucket slots per expert: the balanced load `tokens * k / experts` times `slack`.
+pub fn balanced_bucket(tokens: usize, k: usize, experts: usize, slack: f64) -> usize {
+    let balanced = (tokens * k) as f64 / experts as f64;
+    ((balanced * slack).ceil() as usize).max(1)
+}
+
+/// Context for a runtime name: auto, burn-cpu, onnx, coreml, litert or trtx.
+pub fn create_context(backend: &str, accelerated: bool) -> Result<MLContext<'static>> {
+    let mut options = MLContextOptions::new(MLPowerPreference::Default, accelerated);
+    let hint = match backend {
+        "auto" => None,
+        "burn-cpu" => Some(Backend::BurnCpu),
+        "onnx" => Some(Backend::Onnx),
+        "coreml" => Some(Backend::Coreml),
+        "litert" => Some(Backend::Litert),
+        "trtx" => Some(Backend::Trtx),
+        other => bail!("unknown backend {other}"),
+    };
+    if let Some(hint) = hint {
+        options = options.with_rustnn_backend_hint(hint);
+    }
+    MLContext::create(&options).context("creating the MLContext")
 }

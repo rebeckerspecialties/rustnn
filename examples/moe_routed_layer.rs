@@ -18,10 +18,9 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::Parser;
-use rustnn::backend_selection::Backend;
-use rustnn::mlcontext::{MLContext, MLContextOptions, MLPowerPreference};
+use rustnn::mlcontext::MLContext;
 use rustnn::mlcontextoptions::BackendStatistics;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -33,7 +32,7 @@ mod kernels;
 #[path = "moe_routed_layer/model.rs"]
 mod model;
 
-use graphs::{DenseAll, GatherMatmul, GraphCounters, Meter, SplitGrouped, Strategy};
+use graphs::{GraphCounters, Meter, Strategy};
 use kernels::KernelCounters;
 use model::{Fixture, FixtureKind, FixtureShape, MoeLayer, RouterNorm, Routing, max_abs_error};
 
@@ -374,11 +373,6 @@ fn failed(name: &str, kind: &'static str, error: &anyhow::Error) -> StrategyRepo
     }
 }
 
-fn balanced_bucket(args: &Args, tokens: usize) -> usize {
-    let balanced = (tokens * args.k) as f64 / args.experts as f64;
-    ((balanced * args.bucket_slack).ceil() as usize).max(1)
-}
-
 fn run_scenario(
     args: &Args,
     context: &mut MLContext,
@@ -407,7 +401,7 @@ fn run_scenario(
             .as_ref()
             .is_none_or(|list| list.split(',').any(|s| s.trim() == name))
     };
-    let bucket = balanced_bucket(args, scenario.tokens);
+    let bucket = graphs::balanced_bucket(scenario.tokens, args.k, args.experts, args.bucket_slack);
     let scratch_rows = if args.scratch_rows == 0 {
         bucket * args.experts
     } else {
@@ -435,37 +429,23 @@ fn run_scenario(
             |layer, x, routing| kernels::prefill_grouped(layer, x, routing, scratch_rows),
         )?);
     }
-    type Build<'a, 'c> = Box<dyn FnOnce(&mut MLContext<'c>) -> Result<Box<dyn Strategy + 'c>> + 'a>;
     let tokens = scenario.tokens;
-    let builds: Vec<(&str, Build)> = vec![
-        (
-            "graph-dense-all",
-            Box::new(|context| Ok(Box::new(DenseAll::new(context, layer, tokens)?))),
-        ),
-        (
-            "graph-gather-matmul",
-            Box::new(|context| Ok(Box::new(GatherMatmul::new(context, layer, tokens)?))),
-        ),
-        (
-            "graph-split-grouped",
-            Box::new(|context| Ok(Box::new(SplitGrouped::new(context, layer, tokens, bucket)?))),
-        ),
-    ];
-    for (name, build) in builds {
+    for name in graphs::GRAPH_STRATEGIES {
         if !wanted(name) {
             continue;
         }
         // A backend that cannot build or run one strategy is itself a result worth keeping.
-        let report = build(context).and_then(|mut strategy| {
-            graph_report(
-                args,
-                context,
-                strategy.as_mut(),
-                &fixture,
-                &reference_routing,
-                ids_must_match,
-            )
-        });
+        let report =
+            graphs::build(name, context, layer, tokens, bucket).and_then(|mut strategy| {
+                graph_report(
+                    args,
+                    context,
+                    strategy.as_mut(),
+                    &fixture,
+                    &reference_routing,
+                    ids_must_match,
+                )
+            });
         strategies.push(report.unwrap_or_else(|error| failed(name, "graph", &error)));
     }
 
@@ -491,25 +471,9 @@ fn run_scenario(
     })
 }
 
-fn parse_backend(name: &str) -> Result<Option<Backend>> {
-    Ok(Some(match name {
-        "auto" => return Ok(None),
-        "burn-cpu" => Backend::BurnCpu,
-        "onnx" => Backend::Onnx,
-        "coreml" => Backend::Coreml,
-        "litert" => Backend::Litert,
-        "trtx" => Backend::Trtx,
-        other => bail!("unknown backend {other}"),
-    }))
-}
-
 fn run(args: &Args) -> Result<Value> {
     ensure!(args.k <= args.experts, "k must not exceed experts");
-    let mut options = MLContextOptions::new(MLPowerPreference::Default, args.accelerated);
-    if let Some(backend) = parse_backend(&args.backend)? {
-        options = options.with_rustnn_backend_hint(backend);
-    }
-    let mut context = MLContext::create(&options).context("creating the MLContext")?;
+    let mut context = graphs::create_context(&args.backend, args.accelerated)?;
     let scenarios = [
         Scenario {
             name: "decode",
