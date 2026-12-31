@@ -20,11 +20,16 @@ This changelog consolidates the previous `RELEASE_NOTES_*.md` files into a singl
 - CoreML: the runtime links on tvOS, watchOS and visionOS without patched dependencies. The shim defines `objc_msg_lookup` and `objc_msg_lookup_super`, which the `objc` 0.2 crate calls outside macOS and iOS, and `build.rs` provides the empty `BlocksRuntime` library the `block` crate asks for there.
 
 ### Changed
+- CoreML: the executor sends Objective-C messages through `objc2` 0.6 and `block2` 0.6 instead of `objc` 0.2 and `block` 0.1. `objc2` uses `objc_msgSend` on every Apple target, so the shim no longer defines `objc_msg_lookup` and `build.rs` no longer writes an empty `BlocksRuntime`. An Objective-C exception inside a message is a panic that names it. Debug builds check every message's argument and return types against the method; `NSInteger` arguments and results (`MLMultiArrayDataType`, `MLComputeUnits`, the feature and shape-constraint types) are now `isize`, the width they have on `arm64_32` watchOS. Outside Apple targets the executor type-checks against stand-ins (`src/executors/coreml_objc.rs`).
 - CoreML: every emitted MIL function uses the CoreML8 opset (`ios18`) instead of CoreML7. Models already declared specification version 9, so the systems that load them are the same (iOS 18, macOS 15, watchOS 11 and newer).
 - `clap` and `tracing-subscriber` are now optional, behind a new default `cli` feature that also gates the `rustnn` binary; build with `default-features = false` to use the library without them.
 - The ONNX converter, `protos::onnx` and the `webnn-onnx-utils` dependency are behind a new default `onnx` feature (implied by `onnx-runtime`); `webnn-graph` is used without its `onnx` feature. Builds with `default-features = false` and a non-ONNX backend no longer compile the ONNX schema.
 
 ### Fixed
+- CoreML: carried state written from a `concat` (a sliding key/value window) loads on the CPU on iOS 18, watchOS 11 and macOS 15. Those systems failed to plan such a model with error -14; the stored value now passes through a reshape pair.
+- LiteRT: rank-changing reshapes of relaid operands keep the declared channel order instead of flattening NHWC data as NCHW.
+- LiteRT: a softmax output that the NHWC rewrite relaid keeps the declared channel order.
+- LiteRT: zero paddings no longer emit a no-op `PAD` node.
 - LiteRT: bounded dynamic dimensions are serialized at their maximum sizes (the graph is static and has no resize path).
 - A backend hint for a backend that is not compiled in now names the Cargo feature to enable. On watchOS, CoreML names `coreml-export`, which it needs because watchOS has no Core ML model compiler.
 - CoreML: `reciprocal` keeps the sign of -0, `log` no longer adds an epsilon, `roundEven` rounds ties to even on GPU and Neural Engine requests, float32 `tanh`, `sign` and `neg` keep NaN and zero signs, and `layerNormalization` applies scale and bias in the declared order on nontrailing or permuted axes (#279).
