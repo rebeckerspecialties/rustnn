@@ -29,6 +29,7 @@ This changelog consolidates the previous `RELEASE_NOTES_*.md` files into a singl
 
 ### Fixed
 - CoreML: carried state written from a `concat` (a sliding key/value window) loads on the CPU on iOS 18, watchOS 11 and macOS 15. Those systems failed to plan such a model with error -14; the stored value now passes through a reshape pair.
+- CoreML: `add`, `sub`, `mul`, `div`, `max` and `min` on two scalar constants keep the declared rank, as `pow` already did. Core ML rejected the model for types that constant folding leaves alone, such as float16.
 - LiteRT: rank-changing reshapes of relaid operands keep the declared channel order instead of flattening NHWC data as NCHW.
 - LiteRT: a softmax output that the NHWC rewrite relaid keeps the declared channel order.
 - LiteRT: zero paddings no longer emit a no-op `PAD` node.

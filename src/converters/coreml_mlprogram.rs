@@ -12507,19 +12507,25 @@ impl CoremlMlProgramConverter {
             }
 
             // Constant scalars remain rank zero in MIL, while WebNN scalar results
-            // use [1]. Promote one argument so pow infers that same result rank.
-            if matches!(op, Operation::Pow { .. })
-                && op.output_operand().is_some_and(|id| {
-                    graph_info
-                        .operand(id)
-                        .is_some_and(|operand| operand.descriptor.shape.is_empty())
+            // use [1]. Promote one argument so the operation infers that same result rank.
+            if matches!(
+                op,
+                Operation::Add { .. }
+                    | Operation::Sub { .. }
+                    | Operation::Mul { .. }
+                    | Operation::Div { .. }
+                    | Operation::Max { .. }
+                    | Operation::Min { .. }
+                    | Operation::Pow { .. }
+            ) && op.output_operand().is_some_and(|id| {
+                graph_info
+                    .operand(id)
+                    .is_some_and(|operand| operand.descriptor.shape.is_empty())
+            }) && op.input_operands().iter().all(|&id| {
+                graph_info.operand(id).is_some_and(|operand| {
+                    operand.kind == OperandKind::Constant && operand.descriptor.shape.is_empty()
                 })
-                && op.input_operands().iter().all(|&id| {
-                    graph_info.operand(id).is_some_and(|operand| {
-                        operand.kind == OperandKind::Constant && operand.descriptor.shape.is_empty()
-                    })
-                })
-            {
+            }) {
                 let input = op.input_operands()[0];
                 let mut input_names =
                     Self::input_names_for_operation(graph_info, op, &operand_name_overrides);
@@ -12527,11 +12533,7 @@ impl CoremlMlProgramConverter {
                     &mut main_block,
                     &input_names[0],
                     &[1],
-                    format!(
-                        "{}_pow_vector_{}",
-                        input_names[0],
-                        op.output_operand().unwrap()
-                    ),
+                    format!("{}_vector_{}", input_names[0], op.output_operand().unwrap()),
                     Self::graph_value_mil_type(
                         &graph_info.operand(input).unwrap().descriptor.data_type,
                     )?,
@@ -12548,7 +12550,7 @@ impl CoremlMlProgramConverter {
                         op,
                         &input_names,
                         vec![output],
-                        mil_ops::POW,
+                        self.get_mil_op_type(op.op_type())?,
                     )?);
                 continue;
             }
