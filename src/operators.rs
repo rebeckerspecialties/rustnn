@@ -52,6 +52,7 @@ use crate::{
         MLSliceOptions, MLSplitOptions, MLSqueezeOptions, MLTopKOptions, MLTransposeOptions,
         MLTriangularOptions, MLUnsqueezeOptions, OperandIndex, OperationExtras, OperatorOptions,
     },
+    scan::ScanBody,
 };
 
 // ---------------------------------------------------------------------------
@@ -692,6 +693,19 @@ pub enum Operation {
         outputs: Vec<OperandIndex>,
     },
 
+    // ---------- Scan ----------
+    /// scan(): a loop of a fixed number of steps with carried state, a prototype for
+    /// <https://github.com/webmachinelearning/webnn/issues/559>. See [`crate::scan`].
+    /// `outputs` holds the final states, then the stacked step outputs.
+    Scan {
+        states: Vec<OperandIndex>,
+        sequences: Vec<OperandIndex>,
+        captures: Vec<OperandIndex>,
+        body: Box<ScanBody>,
+        options: Option<MLOperatorOptions>,
+        outputs: Vec<OperandIndex>,
+    },
+
     // ---------- Transpose ----------
     /// [transpose()](https://www.w3.org/TR/webnn/#dom-mlgraphbuilder-transpose)
     Transpose {
@@ -1000,6 +1014,7 @@ impl Operation {
             Operation::Slice { .. } => "slice",
             Operation::Split { .. } => "split",
             Operation::TopK { .. } => "topK",
+            Operation::Scan { .. } => "scan",
             Operation::Transpose { .. } => "transpose",
             Operation::Squeeze { .. } => "squeeze",
             Operation::Unsqueeze { .. } => "unsqueeze",
@@ -1169,6 +1184,12 @@ impl Operation {
             Operation::Slice { input, .. } => vec![*input],
             Operation::Split { input, .. } => vec![*input],
             Operation::TopK { input, .. } => vec![*input],
+            Operation::Scan {
+                states,
+                sequences,
+                captures,
+                ..
+            } => [states.as_slice(), sequences, captures].concat(),
             Operation::Transpose { input, .. } => vec![*input],
             Operation::Squeeze { input, .. } => vec![*input],
             Operation::Unsqueeze { input, .. } => vec![*input],
@@ -1301,6 +1322,7 @@ impl Operation {
             Operation::Slice { outputs, .. } => outputs,
             Operation::Split { outputs, .. } => outputs,
             Operation::TopK { outputs, .. } => outputs,
+            Operation::Scan { outputs, .. } => outputs,
             Operation::Transpose { outputs, .. } => outputs,
             Operation::Squeeze { outputs, .. } => outputs,
             Operation::Unsqueeze { outputs, .. } => outputs,
@@ -1427,12 +1449,380 @@ impl Operation {
             Operation::Slice { options, .. } => opt_label!(options),
             Operation::Split { options, .. } => opt_label!(options),
             Operation::TopK { options, .. } => opt_label!(options),
+            Operation::Scan { options, .. } => opt_label!(options),
             Operation::Transpose { options, .. } => opt_label!(options),
             Operation::Squeeze { options, .. } => opt_label!(options),
             Operation::Unsqueeze { options, .. } => opt_label!(options),
             Operation::Tile { options, .. } => opt_label!(options),
             Operation::Triangular { options, .. } => opt_label!(options),
         }
+    }
+
+    /// Every operand id the operation holds, inputs (also those in options) before outputs, so
+    /// that a pass can move the operation to another graph.
+    pub(crate) fn operand_ids_mut(&mut self) -> Vec<&mut OperandIndex> {
+        let mut ids: Vec<&mut OperandIndex> = Vec::new();
+        let outputs = match self {
+            Operation::Abs { input, outputs, .. }
+            | Operation::Ceil { input, outputs, .. }
+            | Operation::Cos { input, outputs, .. }
+            | Operation::Exp { input, outputs, .. }
+            | Operation::Floor { input, outputs, .. }
+            | Operation::Log { input, outputs, .. }
+            | Operation::Neg { input, outputs, .. }
+            | Operation::Sin { input, outputs, .. }
+            | Operation::Tan { input, outputs, .. }
+            | Operation::Erf { input, outputs, .. }
+            | Operation::Identity { input, outputs, .. }
+            | Operation::Reciprocal { input, outputs, .. }
+            | Operation::Sign { input, outputs, .. }
+            | Operation::Sqrt { input, outputs, .. }
+            | Operation::Tanh { input, outputs, .. }
+            | Operation::Relu { input, outputs, .. }
+            | Operation::Sigmoid { input, outputs, .. }
+            | Operation::LogicalNot { input, outputs, .. }
+            | Operation::ArgMax { input, outputs, .. }
+            | Operation::ArgMin { input, outputs, .. }
+            | Operation::Cast { input, outputs, .. }
+            | Operation::Clamp { input, outputs, .. }
+            | Operation::CumulativeSum { input, outputs, .. }
+            | Operation::Expand { input, outputs, .. }
+            | Operation::Elu { input, outputs, .. }
+            | Operation::HardSigmoid { input, outputs, .. }
+            | Operation::HardSwish { input, outputs, .. }
+            | Operation::LeakyRelu { input, outputs, .. }
+            | Operation::Linear { input, outputs, .. }
+            | Operation::Pad { input, outputs, .. }
+            | Operation::AveragePool2d { input, outputs, .. }
+            | Operation::MaxPool2d { input, outputs, .. }
+            | Operation::L2Pool2d { input, outputs, .. }
+            | Operation::ReduceSum { input, outputs, .. }
+            | Operation::ReduceMean { input, outputs, .. }
+            | Operation::ReduceMax { input, outputs, .. }
+            | Operation::ReduceMin { input, outputs, .. }
+            | Operation::ReduceProduct { input, outputs, .. }
+            | Operation::ReduceL1 { input, outputs, .. }
+            | Operation::ReduceL2 { input, outputs, .. }
+            | Operation::ReduceLogSum { input, outputs, .. }
+            | Operation::ReduceLogSumExp { input, outputs, .. }
+            | Operation::ReduceSumSquare { input, outputs, .. }
+            | Operation::Reshape { input, outputs, .. }
+            | Operation::Resample2d { input, outputs, .. }
+            | Operation::Reverse { input, outputs, .. }
+            | Operation::Softmax { input, outputs, .. }
+            | Operation::Slice { input, outputs, .. }
+            | Operation::Split { input, outputs, .. }
+            | Operation::TopK { input, outputs, .. }
+            | Operation::Transpose { input, outputs, .. }
+            | Operation::Squeeze { input, outputs, .. }
+            | Operation::Unsqueeze { input, outputs, .. }
+            | Operation::Tile { input, outputs, .. }
+            | Operation::Triangular { input, outputs, .. }
+            | Operation::Softplus { input, outputs, .. }
+            | Operation::Softsign { input, outputs, .. }
+            | Operation::Gelu { input, outputs, .. }
+            | Operation::Shape { input, outputs, .. }
+            | Operation::IsNaN { input, outputs, .. }
+            | Operation::IsInfinite { input, outputs, .. }
+            | Operation::RoundEven { input, outputs, .. } => {
+                ids.push(input);
+                outputs
+            }
+            Operation::Add { a, b, outputs, .. }
+            | Operation::Sub { a, b, outputs, .. }
+            | Operation::Mul { a, b, outputs, .. }
+            | Operation::Div { a, b, outputs, .. }
+            | Operation::Pow { a, b, outputs, .. }
+            | Operation::Max { a, b, outputs, .. }
+            | Operation::Min { a, b, outputs, .. }
+            | Operation::Matmul { a, b, outputs, .. }
+            | Operation::Equal { a, b, outputs, .. }
+            | Operation::NotEqual { a, b, outputs, .. }
+            | Operation::Greater { a, b, outputs, .. }
+            | Operation::GreaterOrEqual { a, b, outputs, .. }
+            | Operation::Lesser { a, b, outputs, .. }
+            | Operation::LesserOrEqual { a, b, outputs, .. }
+            | Operation::LogicalAnd { a, b, outputs, .. }
+            | Operation::LogicalOr { a, b, outputs, .. }
+            | Operation::LogicalXor { a, b, outputs, .. } => {
+                ids.extend([a, b]);
+                outputs
+            }
+            Operation::Where {
+                condition,
+                true_value,
+                false_value,
+                outputs,
+                ..
+            } => {
+                ids.extend([condition, true_value, false_value]);
+                outputs
+            }
+            Operation::BatchNormalization {
+                input,
+                mean,
+                variance,
+                options,
+                outputs,
+                ..
+            } => {
+                ids.extend([input, mean, variance]);
+                if let Some(o) = options {
+                    ids.extend([o.scale.as_mut(), o.bias.as_mut()].into_iter().flatten());
+                }
+                outputs
+            }
+            Operation::Conv2d {
+                input,
+                filter,
+                options,
+                outputs,
+                ..
+            } => {
+                ids.extend([input, filter]);
+                if let Some(o) = options {
+                    ids.extend([o.bias.as_mut()].into_iter().flatten());
+                }
+                outputs
+            }
+            Operation::ConvTranspose2d {
+                input,
+                filter,
+                options,
+                outputs,
+                ..
+            } => {
+                ids.extend([input, filter]);
+                if let Some(o) = options {
+                    ids.extend([o.bias.as_mut()].into_iter().flatten());
+                }
+                outputs
+            }
+            Operation::Concat {
+                inputs, outputs, ..
+            } => {
+                ids.extend(inputs);
+                outputs
+            }
+            Operation::Gather {
+                input,
+                indices,
+                outputs,
+                ..
+            } => {
+                ids.extend([input, indices]);
+                outputs
+            }
+            Operation::GatherElements {
+                input,
+                indices,
+                outputs,
+                ..
+            } => {
+                ids.extend([input, indices]);
+                outputs
+            }
+            Operation::GatherND {
+                input,
+                indices,
+                outputs,
+                ..
+            } => {
+                ids.extend([input, indices]);
+                outputs
+            }
+            Operation::Gemm {
+                a,
+                b,
+                options,
+                outputs,
+                ..
+            } => {
+                ids.extend([a, b]);
+                if let Some(o) = options {
+                    ids.extend([o.c.as_mut()].into_iter().flatten());
+                }
+                outputs
+            }
+            Operation::Gru {
+                input,
+                weight,
+                recurrence,
+                options,
+                outputs,
+                ..
+            } => {
+                ids.extend([input, weight, recurrence]);
+                if let Some(o) = options {
+                    ids.extend(
+                        [
+                            o.bias.as_mut(),
+                            o.recurrent_bias.as_mut(),
+                            o.initial_hidden_state.as_mut(),
+                        ]
+                        .into_iter()
+                        .flatten(),
+                    );
+                }
+                outputs
+            }
+            Operation::GruCell {
+                input,
+                weight,
+                recurrence,
+                hidden_state,
+                options,
+                outputs,
+                ..
+            } => {
+                ids.extend([input, weight, recurrence, hidden_state]);
+                if let Some(o) = options {
+                    ids.extend(
+                        [o.bias.as_mut(), o.recurrent_bias.as_mut()]
+                            .into_iter()
+                            .flatten(),
+                    );
+                }
+                outputs
+            }
+            Operation::Lstm {
+                input,
+                weight,
+                recurrence,
+                options,
+                outputs,
+                ..
+            } => {
+                ids.extend([input, weight, recurrence]);
+                if let Some(o) = options {
+                    ids.extend(
+                        [
+                            o.bias.as_mut(),
+                            o.recurrent_bias.as_mut(),
+                            o.peephole_weight.as_mut(),
+                            o.initial_hidden_state.as_mut(),
+                            o.initial_cell_state.as_mut(),
+                        ]
+                        .into_iter()
+                        .flatten(),
+                    );
+                }
+                outputs
+            }
+            Operation::LstmCell {
+                input,
+                weight,
+                recurrence,
+                hidden_state,
+                cell_state,
+                options,
+                outputs,
+                ..
+            } => {
+                ids.extend([input, weight, recurrence, hidden_state, cell_state]);
+                if let Some(o) = options {
+                    ids.extend(
+                        [
+                            o.bias.as_mut(),
+                            o.recurrent_bias.as_mut(),
+                            o.peephole_weight.as_mut(),
+                        ]
+                        .into_iter()
+                        .flatten(),
+                    );
+                }
+                outputs
+            }
+            Operation::InstanceNormalization {
+                input,
+                options,
+                outputs,
+                ..
+            } => {
+                ids.extend([input]);
+                if let Some(o) = options {
+                    ids.extend([o.scale.as_mut(), o.bias.as_mut()].into_iter().flatten());
+                }
+                outputs
+            }
+            Operation::LayerNormalization {
+                input,
+                options,
+                outputs,
+                ..
+            } => {
+                ids.extend([input]);
+                if let Some(o) = options {
+                    ids.extend([o.scale.as_mut(), o.bias.as_mut()].into_iter().flatten());
+                }
+                outputs
+            }
+            Operation::ScatterElements {
+                input,
+                indices,
+                updates,
+                outputs,
+                ..
+            } => {
+                ids.extend([input, indices, updates]);
+                outputs
+            }
+            Operation::ScatterND {
+                input,
+                indices,
+                updates,
+                outputs,
+                ..
+            } => {
+                ids.extend([input, indices, updates]);
+                outputs
+            }
+            Operation::Prelu {
+                input,
+                slope,
+                outputs,
+                ..
+            } => {
+                ids.extend([input, slope]);
+                outputs
+            }
+            Operation::QuantizeLinear {
+                input,
+                scale,
+                zero_point,
+                outputs,
+                ..
+            } => {
+                ids.extend([input, scale]);
+                ids.extend(zero_point.as_mut());
+                outputs
+            }
+            Operation::DequantizeLinear {
+                input,
+                scale,
+                zero_point,
+                outputs,
+                ..
+            } => {
+                ids.extend([input, scale]);
+                ids.extend(zero_point.as_mut());
+                outputs
+            }
+            Operation::Scan {
+                states,
+                sequences,
+                captures,
+                outputs,
+                ..
+            } => {
+                ids.extend(states);
+                ids.extend(sequences);
+                ids.extend(captures);
+                outputs
+            }
+        };
+        ids.extend(outputs);
+        ids
     }
 
     /// Legacy input operand indices. Same as [`Self::inputs`].
@@ -1624,6 +2014,16 @@ impl Operation {
             }
             Operation::TopK { k, .. } => {
                 obj.insert("k".to_string(), serde_json::json!(k));
+            }
+            Operation::Scan {
+                states,
+                sequences,
+                body,
+                ..
+            } => {
+                obj.insert("states".to_string(), serde_json::json!(states.len()));
+                obj.insert("sequences".to_string(), serde_json::json!(sequences.len()));
+                obj.insert("body".to_string(), serde_json::json!(body));
             }
             Operation::Tile { repetitions, .. } => {
                 obj.insert("repetitions".to_string(), serde_json::json!(repetitions));
@@ -2141,6 +2541,11 @@ impl Operation {
                 tag.clone(),
                 vec![*input],
                 OO::TopK(options.clone().unwrap_or_default()),
+            ),
+            Operation::Scan { options, .. } => (
+                tag.clone(),
+                self.inputs(),
+                OO::Operator(options.clone().unwrap_or_default()),
             ),
             Operation::Transpose { input, options, .. } => (
                 tag.clone(),
@@ -2860,6 +3265,18 @@ impl Operation {
                 options: attributes.as_top_k().cloned(),
                 outputs: outputs.to_vec(),
             }),
+            "scan" => {
+                let (states, sequences, body) = extras.scan?;
+                let end = states.checked_add(sequences)?;
+                Some(Operation::Scan {
+                    states: input_operands.get(..states)?.to_vec(),
+                    sequences: input_operands.get(states..end)?.to_vec(),
+                    captures: input_operands.get(end..)?.to_vec(),
+                    body,
+                    options: attributes.as_operator().cloned(),
+                    outputs: outputs.to_vec(),
+                })
+            }
             "transpose" if !input_operands.is_empty() => Some(Operation::Transpose {
                 input: at(input_operands, 0)?,
                 options: attributes.as_transpose().cloned(),

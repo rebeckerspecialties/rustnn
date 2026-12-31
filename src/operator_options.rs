@@ -100,6 +100,8 @@ pub struct OperationExtras {
     pub split_equal_parts: Option<u32>,
     /// `k` of `topK`.
     pub k: Option<u32>,
+    /// Number of states, number of sequences and body of `scan`.
+    pub scan: Option<(usize, usize, Box<crate::scan::ScanBody>)>,
     /// `expand()` method argument `newShape` (not part of MLOperatorOptions).
     pub expand_new_shape: Option<Vec<MLDimension>>,
     /// `tile()` method argument `repetitions` (not part of MLOperatorOptions).
@@ -145,6 +147,17 @@ impl OperationExtras {
             }
             "topK" => {
                 out.k = remove_u32(obj, "k");
+            }
+            "scan" => {
+                let states = remove_u32(obj, "states");
+                let sequences = remove_u32(obj, "sequences");
+                let body = obj
+                    .remove("body")
+                    .and_then(|b| serde_json::from_value(b).ok());
+                out.scan = states
+                    .zip(sequences)
+                    .zip(body)
+                    .map(|((states, sequences), body)| (states as usize, sequences as usize, body));
             }
             "expand" => {
                 let _ = obj.remove("axes");
@@ -1370,6 +1383,7 @@ impl OperatorOptions {
                 "reverse" => try_opt!(MLReverseOptions, Reverse),
                 "scatterElements" => try_opt!(MLScatterOptions, ScatterElements),
                 "softmax" => try_opt!(MLOperatorOptions, Operator),
+                "scan" => try_opt!(MLOperatorOptions, Operator),
                 "slice" => try_opt!(MLSliceOptions, Slice),
                 "split" => try_opt!(MLSplitOptions, Split),
                 "topK" => try_opt!(MLTopKOptions, TopK),

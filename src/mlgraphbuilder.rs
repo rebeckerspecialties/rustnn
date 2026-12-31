@@ -42,6 +42,7 @@ use crate::operator_options::{
     MLSliceOptions, MLSplitOptions, MLSqueezeOptions, MLTopKOptions, MLTransposeOptions,
     MLTriangularOptions, MLUnsqueezeOptions, OperandIndex,
 };
+use crate::scan::ScanBody;
 use crate::shape_inference::{
     ReduceOptions, SplitSpec, infer_concat_shape_dimensions, infer_conv_transpose2d_shape,
     infer_conv2d_shape, infer_expand_shape_dimensions, infer_gather_shape_dimensions,
@@ -72,6 +73,29 @@ pub struct MLGraphBuilder<'context, 'builder> {
     backend: Box<dyn MLBackendBuilder<'context, 'builder> + 'builder>,
 
     recorder: Option<GraphRecorder>,
+
+    /// Unroll every `scan` even if the backend has a loop.
+    unroll_scan: bool,
+}
+
+/// The inputs of one [`scan`](MLGraphBuilder::scan) step, as operands of the body.
+#[derive(Debug, Clone)]
+pub struct MLScanStep {
+    /// The states after the previous step, or the initial ones.
+    pub states: Vec<MLOperand>,
+    /// This step's slice of every sequence.
+    pub slices: Vec<MLOperand>,
+    /// The operands that are the same in every step.
+    pub captures: Vec<MLOperand>,
+}
+
+/// What a [`scan`](MLGraphBuilder::scan) step, or the whole scan, returns.
+#[derive(Debug, Clone, Default)]
+pub struct MLScanOutputs {
+    /// The next states of a step; the final states of the scan.
+    pub states: Vec<MLOperand>,
+    /// The outputs of a step; for the scan, stacked along a new leading dimension.
+    pub outputs: Vec<MLOperand>,
 }
 
 #[derive(Debug)]
@@ -213,11 +237,11 @@ fn shape_dims_u32(shape: &[Dimension]) -> Vec<u32> {
     shape.iter().map(get_static_or_max_size).collect()
 }
 
-fn infer_shape_err(
+fn infer_shape_err<T>(
     op_name: &'static str,
     operation: &Operation,
-    result: std::result::Result<Vec<Dimension>, GraphError>,
-) -> Result<Vec<Dimension>> {
+    result: std::result::Result<T, GraphError>,
+) -> Result<T> {
     result.map_err(|source| {
         Box::new(ShapeInferenceError::InferError {
             op_name,
@@ -838,6 +862,25 @@ fn top_k_shape(
     ])
 }
 
+fn scan_shape(
+    operation: &Operation,
+    graph: &GraphInfo,
+    [states, sequences, captures]: [&[u32]; 3],
+    body: &ScanBody,
+) -> Result<Vec<OperandDescriptor>> {
+    let descriptors = |ids: &[u32]| -> Result<Vec<&OperandDescriptor>> {
+        let find = |&id: &u32| get_operand(MLOperand { id: id as usize }, graph);
+        ids.iter().map(|id| Ok(&find(id)?.descriptor)).collect()
+    };
+    let inferred = crate::scan::infer(
+        &descriptors(states)?,
+        &descriptors(sequences)?,
+        &descriptors(captures)?,
+        body,
+    );
+    Ok(infer_shape_err("scan", operation, inferred)?.1)
+}
+
 fn shape_op_shape(input: MLOperand, graph: &GraphInfo) -> Result<OperandDescriptor> {
     let operand = get_operand(input, graph)?;
     let rank = operand.descriptor.shape.len() as u32;
@@ -1453,6 +1496,13 @@ fn infer_descriptors_unchecked(
             options.as_ref(),
             graph,
         ),
+        Operation::Scan {
+            states,
+            sequences,
+            captures,
+            body,
+            ..
+        } => scan_shape(operation, graph, [states, sequences, captures], body),
         Operation::Gru {
             input,
             steps,
@@ -1952,7 +2002,7 @@ fn shape_inference_single_output(
             options,
             graph,
         ),
-        Operation::Split { .. } | Operation::TopK { .. } => {
+        Operation::Split { .. } | Operation::TopK { .. } | Operation::Scan { .. } => {
             panic!("This method only supports single output ops. Use shape_inference_multi_output")
         }
         Operation::Transpose { input, options, .. } => transpose_shape(
@@ -2103,6 +2153,7 @@ impl<'context, 'builder> MLGraphBuilder<'context, 'builder> {
         MLGraphBuilder {
             backend: Box::new(UncompiledBackendBuilder),
             recorder: Some(GraphRecorder::new()),
+            unroll_scan: false,
         }
     }
 
@@ -2120,6 +2171,7 @@ impl<'context, 'builder> MLGraphBuilder<'context, 'builder> {
                     .with_bypass_allowed_data_types_checks(options.bypass_allowed_data_types_checks)
                     .with_allow_int4_uint4(options.allow_int4_uint4),
             ),
+            unroll_scan: options.rustnn_options.unroll_scan,
         }
     }
 
@@ -2137,6 +2189,7 @@ impl<'context, 'builder> MLGraphBuilder<'context, 'builder> {
                     .with_bypass_allowed_data_types_checks(context.bypass_allowed_data_types_checks)
                     .with_allow_int4_uint4(context.allow_int4_uint4),
             ),
+            unroll_scan: context.unroll_scan,
         })
     }
 
@@ -2147,6 +2200,12 @@ impl<'context, 'builder> MLGraphBuilder<'context, 'builder> {
         &mut self,
         graph: GraphInfo,
     ) -> crate::error::Result<MLGraph<'context>> {
+        let native = !self.unroll_scan && self.backend.has_native_scan(&graph);
+        let graph = if graph.has_scan() && !native {
+            crate::scan::unroll(&graph)?
+        } else {
+            graph
+        };
         self.backend.build(graph)
     }
 
@@ -2270,7 +2329,7 @@ impl<'context, 'builder> MLGraphBuilder<'context, 'builder> {
         outputs: &'_ MLNamedOperands,
     ) -> crate::error::Result<MLGraph<'context>> {
         let graph = self.finish_graph_info(outputs)?;
-        self.backend.build(graph)
+        self.build_graph_info(graph)
     }
 
     /// Finalize the recorded graph and return it without compiling it for a runtime backend.
@@ -2738,6 +2797,106 @@ impl<'context, 'builder> MLGraphBuilder<'context, 'builder> {
             outputs: vec![base, base + 1],
         };
         self.add_multi_output_operation(operation)
+    }
+
+    /// Runs `body` once per step along the leading dimension of `sequences`, carrying `states`.
+    ///
+    /// Every step gets the current states, one slice of each sequence (without the leading
+    /// dimension) and the `captures`, which are the same in every step. It returns the next
+    /// states, with unchanged types and shapes, and any number of step outputs. The result holds
+    /// the final states and each step output stacked along a new leading dimension.
+    ///
+    /// Prototype for <https://github.com/webmachinelearning/webnn/issues/559>; see
+    /// [`crate::scan`]. The body records into a builder of its own: outer operands reach it only
+    /// as `captures`, and constants it creates are stored once.
+    pub fn scan(
+        &mut self,
+        states: &[MLOperand],
+        sequences: &[MLOperand],
+        captures: &[MLOperand],
+        body: impl FnOnce(
+            &mut MLGraphBuilder<'static, 'static>,
+            MLScanStep,
+        ) -> crate::error::Result<MLScanOutputs>,
+    ) -> crate::error::Result<MLScanOutputs> {
+        let recorder = self
+            .recorder
+            .as_ref()
+            .ok_or(GraphBuilderError::GraphAlreadyBuilt)?;
+        let mut step_recorder = recorder.nested();
+        let mut declare = |role: &str, operands: &[MLOperand], drop: usize| -> Result<Vec<_>> {
+            let declare_one = |(i, &operand): (usize, &MLOperand)| {
+                let mut descriptor = get_operand(operand, recorder)?.descriptor.clone();
+                descriptor.shape.drain(..drop.min(descriptor.shape.len()));
+                let id = step_recorder.add_input(format!("{role}_{i}"), descriptor) as usize;
+                Ok(MLOperand { id })
+            };
+            operands.iter().enumerate().map(declare_one).collect()
+        };
+        let step = MLScanStep {
+            states: declare("state", states, 0)?,
+            slices: declare("slice", sequences, 1)?,
+            captures: declare("capture", captures, 0)?,
+        };
+        let mut step_builder = MLGraphBuilder {
+            backend: Box::new(UncompiledBackendBuilder),
+            recorder: Some(step_recorder),
+            unroll_scan: false,
+        };
+        let result = body(&mut step_builder, step)?;
+        if result.states.len() != states.len() {
+            return Err(crate::GraphError::ShapeInferenceFailed {
+                reason: format!(
+                    "scan: the body returns {} states for {}",
+                    result.states.len(),
+                    states.len()
+                ),
+            }
+            .into());
+        }
+
+        // Give every result an operand of its own that an operation computes.
+        let mut named = MLNamedOperands::new();
+        let mut outputs = Vec::new();
+        let names = (0..states.len())
+            .map(|i| format!("next_state_{i}"))
+            .chain((0..result.outputs.len()).map(|i| format!("output_{i}")))
+            .collect::<Vec<_>>();
+        for (name, &operand) in names
+            .iter()
+            .zip(result.states.iter().chain(&result.outputs))
+        {
+            let graph = step_builder
+                .recorder
+                .as_ref()
+                .ok_or(GraphBuilderError::GraphAlreadyBuilt)?;
+            let computed = get_operand(operand, graph)?.kind == OperandKind::Intermediate;
+            let own = computed && !outputs.contains(&(operand.id as u32));
+            let operand = if own {
+                operand
+            } else {
+                step_builder.identity(operand)?
+            };
+            outputs.push(operand.id as u32);
+            named.insert(name, operand);
+        }
+        let graph = step_builder.finish_graph_info(&named)?;
+
+        let ids = |operands: &[MLOperand]| operands.iter().map(|o| o.id as u32).collect();
+        let operation = Operation::Scan {
+            states: ids(states),
+            sequences: ids(sequences),
+            captures: ids(captures),
+            outputs: recorder.next_output_ids(outputs.len()),
+            body: Box::new(ScanBody { graph, outputs }),
+            options: None,
+        };
+        let mut operands = self.add_multi_output_operation(operation)?;
+        let outputs = operands.split_off(states.len());
+        Ok(MLScanOutputs {
+            states: operands,
+            outputs,
+        })
     }
 
     impl_ternary_op!(

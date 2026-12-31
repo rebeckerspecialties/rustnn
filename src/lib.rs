@@ -155,6 +155,7 @@ pub mod operator_options;
 pub mod operators;
 pub mod protos;
 pub mod runtime_checks;
+pub mod scan;
 pub mod shape_inference;
 pub mod tensor;
 pub mod webnn_json;

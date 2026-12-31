@@ -154,6 +154,24 @@ so `accelerated = true` on an ONNX Runtime build without a GPU execution provide
 
 The selection order and the per-backend requirements are described in [Backends](https://rustnn.github.io/rustnn/api/rustnn/backend_selection/).
 
+### Loop over a sequence
+
+`examples/scan_benchmark.rs` stacks gated linear attention layers. Each updates a matrix state
+per head once per token, a recurrence that `cumulativeSum`, `gru` and `lstm` cannot express, in
+one `scan` (a prototype for [webnn#559](https://github.com/webmachinelearning/webnn/issues/559)).
+It prints the time to record and build the graph, the run time and the peak memory:
+
+```bash
+make onnxruntime-download   # then export ORT_DYLIB_PATH as printed
+cargo run --release --features onnx-runtime --example scan_benchmark -- --steps 256
+cargo run --release --features onnx-runtime --example scan_benchmark -- --steps 256 --unroll
+cargo run --release --features coreml-runtime --example scan_benchmark -- \
+    --backend coreml --accelerated --float16 --steps 256
+```
+
+`--unroll` replaces the loop by one copy of its body per step, `--check` runs both forms and
+compares the results, and `--save-onnx FILE` or `--save-coreml FILE` writes the converted model.
+
 ### Routed mixture-of-experts layer
 
 `examples/moe_routed_layer.rs` runs one mixture-of-experts feed-forward block (router,

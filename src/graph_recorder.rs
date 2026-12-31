@@ -40,6 +40,14 @@ impl GraphRecorder {
         self.graph.quantized = quantized;
     }
 
+    /// An empty recorder with the same data type policies, for a graph inside this one.
+    pub(crate) fn nested(&self) -> Self {
+        Self {
+            graph: GraphInfo::default(),
+            ..*self
+        }
+    }
+
     /// Returns the contiguous operand IDs expected for the next outputs.
     pub(crate) fn next_output_ids(&self, count: usize) -> Vec<u32> {
         let base = self.graph.operands.len() as u32;

@@ -522,6 +522,7 @@ fn equivalent_output_names(graph: &LoweringGraph<'_>) -> HashMap<String, String>
         .collect()
 }
 mod precision;
+mod scan;
 
 /// Whether a layerNormalization normalizes the trailing axes in ascending order, the layout
 /// in which MIL `layer_norm` applies constant `gamma`/`beta` exactly as WebNN's scale and
@@ -7628,6 +7629,17 @@ impl CoremlMlProgramConverter {
                 continue;
             }
 
+            if let Operation::Scan { .. } = op {
+                self.emit_scan(
+                    graph_info,
+                    op,
+                    &operand_name_overrides,
+                    weight_builder,
+                    &mut main_block,
+                )?;
+                continue;
+            }
+
             if let Operation::RoundEven { input, .. } = op {
                 let output_id =
                     op.output_operand()
@@ -12813,22 +12825,10 @@ impl CoremlMlProgramConverter {
                     .iter()
                     .any(|output| equivalent_outputs.contains_key(&output.name))
             });
-            for operation in &mut main_block.operations {
-                for argument in operation.inputs.values_mut() {
-                    for binding in &mut argument.arguments {
-                        if let Some(Binding::Name(name)) = &mut binding.binding
-                            && let Some(canonical) = equivalent_outputs.get(name)
-                        {
-                            *name = canonical.clone();
-                        }
-                    }
-                }
-            }
-            for name in &mut main_block.outputs {
-                if let Some(canonical) = equivalent_outputs.get(name) {
-                    *name = canonical.clone();
-                }
-            }
+            scan::rename_values(&mut main_block, &|name| {
+                let canonical = equivalent_outputs.get(name);
+                canonical.map_or_else(|| name.to_string(), String::clone)
+            });
             let mut retained = std::collections::HashSet::new();
             main_block
                 .outputs
@@ -13076,6 +13076,14 @@ impl CoremlMlProgramConverter {
         if !crate::graph::dynamic_inputs_enabled() && graph_info.has_dynamic_dimensions() {
             return Err(GraphError::DynamicInputsFeatureDisabled);
         }
+        let exact = precision == crate::mlcontextoptions::CoremlFloat16Precision::Exact;
+        let unrolled;
+        let graph_info = if scan::has_loop(graph_info, exact) {
+            graph_info
+        } else {
+            unrolled = crate::scan::unroll(graph_info)?;
+            &unrolled
+        };
         // Fold transposes, reshapes and casts of constants into new constants first, for
         // both float16 lowerings: the Neural Engine admits `matmul(x, const)` but not
         // `matmul(x, transpose(const))`, and the literal lowering would also transpose the
@@ -13087,7 +13095,6 @@ impl CoremlMlProgramConverter {
         // precision pipeline the compressed constant returns +0 where the literal chain
         // returns -0 (a zero difference, or a zero scale, with a negative sign). Without a
         // float16 operand the exact lowering is the native one and takes the rewrite too.
-        let exact = precision == crate::mlcontextoptions::CoremlFloat16Precision::Exact;
         let chains = if exact
             && graph_info
                 .operands

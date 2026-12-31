@@ -285,6 +285,11 @@ pub(crate) enum ConstExport {
 
 /// Convert GraphInfo to GraphJson, embedding constant data inline.
 pub fn to_graph_json(graph: &GraphInfo, quantized: bool) -> Result<GraphJson, GraphError> {
+    // The format has no nested graphs: a scan is written as its unrolled operations.
+    if graph.has_scan() {
+        let unrolled = crate::scan::unroll(graph)?;
+        return to_graph_json_with_consts(&unrolled, quantized, ConstExport::Inline, None);
+    }
     to_graph_json_with_consts(graph, quantized, ConstExport::Inline, None)
 }
 

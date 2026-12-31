@@ -189,7 +189,7 @@ pub fn pack_uint4_from_i32(values: &[i32]) -> Vec<u8> {
 }
 
 /// Data type and shape of an operand in the graph model.
-#[derive(Debug, Clone, Serialize, Deserialize, Hash)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Hash)]
 pub struct OperandDescriptor {
     /// Element type.
     pub data_type: DataType,
@@ -262,7 +262,7 @@ pub enum OperandKind {
 }
 
 /// A graph operand: its role, descriptor and optional name.
-#[derive(Debug, Clone, Serialize, Deserialize, Hash)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Hash)]
 pub struct Operand {
     /// Role in the graph.
     pub kind: OperandKind,
@@ -275,7 +275,7 @@ pub struct Operand {
 
 /// Raw bytes of a constant operand (little-endian, 4-bit types nibble-packed).
 #[serde_as]
-#[derive(Debug, Clone, Serialize, Deserialize, Hash)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Hash)]
 pub struct ConstantData {
     /// The bytes; base64 in JSON.
     #[serde_as(as = "Base64")]
@@ -286,7 +286,7 @@ pub struct ConstantData {
 }
 
 /// The complete backend-agnostic graph.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct GraphInfo {
     /// All operands; operations refer to them by index.
     pub operands: Vec<Operand>,
@@ -308,6 +308,12 @@ pub struct GraphInfo {
 }
 
 impl GraphInfo {
+    /// Whether the graph holds a [`scan`](crate::scan).
+    pub(crate) fn has_scan(&self) -> bool {
+        let scan = |operation: &Operation| matches!(operation, Operation::Scan { .. });
+        self.operations.iter().any(scan)
+    }
+
     /// The operand with index `id`, if it exists.
     pub fn operand(&self, id: u32) -> Option<&Operand> {
         self.operands.get(id as usize)

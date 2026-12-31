@@ -149,6 +149,8 @@ fn spec_operation_name(operation: &Operation) -> Option<OperationName> {
         Operation::Shape { .. } => None,
         // Draft operation (webnn PR 987): any input data type, no generated rules yet.
         Operation::TopK { .. } => None,
+        // Prototype: the step graph checks its own operations.
+        Operation::Scan { .. } => None,
         _ => Some(
             operation
                 .op_type()
@@ -160,7 +162,9 @@ fn spec_operation_name(operation: &Operation) -> Option<OperationName> {
 
 fn output_name(operation: &Operation, index: usize) -> OperandName {
     match operation {
-        Operation::Split { .. } | Operation::TopK { .. } => OperandName::Outputs,
+        Operation::Split { .. } | Operation::TopK { .. } | Operation::Scan { .. } => {
+            OperandName::Outputs
+        }
         Operation::Gru { .. } | Operation::Lstm { .. } | Operation::LstmCell { .. } => [
             OperandName::Outputs0,
             OperandName::Outputs1,
@@ -384,6 +388,16 @@ pub(crate) fn named_input_operands(operation: &Operation) -> Vec<(OperandName, u
         Operation::Conv2d { input, filter, .. }
         | Operation::ConvTranspose2d { input, filter, .. } => {
             vec![(OperandName::Input, *input), (OperandName::Filter, *filter)]
+        }
+
+        Operation::Scan {
+            states,
+            sequences,
+            captures,
+            ..
+        } => {
+            let operands = states.iter().chain(sequences).chain(captures);
+            operands.map(|id| (OperandName::Inputs, *id)).collect()
         }
 
         Operation::Concat { inputs, .. } => {

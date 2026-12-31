@@ -9,11 +9,11 @@ Operation names are the WebNN builder names returned by `Operation::op_type()` i
 
 | Backend | Converter source | Detection rule | Supported |
 |---|---|---|---|
-| Burn CPU | `src/executors/burn/execute.rs` | `Operation` variants handled by the runtime interpreter (type constraints apply) | 99 of 99 |
-| ONNX Runtime | `src/converters/onnx.rs` | `Operation` variants referenced by the converter | 99 of 99 |
-| CoreML | `src/converters/coreml_mlprogram.rs` | `Operation` variants referenced by the converter, plus names in its op-type dispatch | 99 of 99 |
-| TensorRT | `src/converters/trtx.rs` | keys of the `match op_type` dispatch table | 97 of 99 |
-| LiteRT | `src/converters/litert.rs` | `Operation` variants referenced by the converter | 92 of 99 |
+| Burn CPU | `src/executors/burn/execute.rs` | `Operation` variants handled by the runtime interpreter (type constraints apply) | 99 of 100 |
+| ONNX Runtime | `src/converters/onnx.rs` | `Operation` variants referenced by the converter | 100 of 100 |
+| CoreML | `src/converters/coreml_mlprogram.rs` | `Operation` variants referenced by the converter, plus names in its op-type dispatch | 100 of 100 |
+| TensorRT | `src/converters/trtx.rs` | keys of the `match op_type` dispatch table | 97 of 100 |
+| LiteRT | `src/converters/litert.rs` | `Operation` variants referenced by the converter | 92 of 100 |
 
 ## Operation matrix
 
@@ -96,6 +96,7 @@ Operation names are the WebNN builder names returned by `Operation::op_type()` i
 | `reshape` | yes | yes | yes | yes | yes |
 | `reverse` | yes | yes | yes | yes | yes |
 | `roundEven` | yes | yes | yes | yes | yes |
+| `scan` | - | yes | yes | - | - |
 | `scatterElements` | yes | yes | yes | yes | yes |
 | `scatterND` | yes | yes | yes | yes | yes |
 | `shape` | yes | yes | yes | - | - |
@@ -121,11 +122,11 @@ Operation names are the WebNN builder names returned by `Operation::op_type()` i
 
 ## Unsupported operations per backend
 
-- Burn CPU: none
+- Burn CPU: `scan`
 - ONNX Runtime: none
 - CoreML: none
-- TensorRT: `shape`, `topK`
-- LiteRT: `gru`, `gruCell`, `lstm`, `lstmCell`, `shape`, `topK`, `unsqueeze`
+- TensorRT: `scan`, `shape`, `topK`
+- LiteRT: `gru`, `gruCell`, `lstm`, `lstmCell`, `scan`, `shape`, `topK`, `unsqueeze`
 
 ## Notes
 

@@ -44,6 +44,21 @@ refitting runtime weights belong to `src/backends/<name>.rs`.
 Shared helpers: `pool2d_shared.rs` (window and padding arithmetic used by several backends) and
 `weight_file_builder.rs` (the CoreML weight blob).
 
+## Loops
+
+`scan` (prototype, webnn#559) is the only operation with a graph inside. `src/scan.rs` holds its
+rules and two rewrites:
+
+- `unroll` replaces a scan by one copy of its body per step. `MLGraphBuilder` applies it when
+  `MLBackendBuilder::has_native_scan` is false, which is the default, so a converter without a
+  loop never sees the operation. `.webnn` export applies it too.
+- `counted_body` turns the body into the form that a counted loop runs: the step number and the
+  stacked outputs become loop variables, `gather` reads the slices and `scatterND` writes the
+  rows. A converter lowers that graph like any other and adds only the loop around it.
+
+A new native lowering overrides `has_native_scan`. `tests/test_scan.rs` compares both forms with
+a scalar reference on every runtime of the build.
+
 ## Structure of a converter
 
 Every converter follows the same passes:
@@ -91,6 +106,10 @@ Rules that hold for every converter:
 - `topK` (draft, webnn#987) emits one `TopK` with `K` as an int64 initializer and casts the
   int64 indices to int32. Float16, int8, uint8 and uint32 inputs are cast to a wider type the
   ONNX Runtime kernel accepts and back; other types are rejected.
+- `scan` emits one `Scan` whose body is the converted step graph. ONNX shares one namespace
+  between a graph and its subgraphs, so the names of the body get a prefix, and a capture is a
+  reference to the outer value. Large constants of the body move to the outer graph, where they
+  can be external; small ones stay, because shape inference of the body reads them.
 
 ### TensorRT-RTX
 
@@ -290,6 +309,12 @@ Rules that hold for every converter:
 - `topK` (draft, webnn#987) emits one MIL `topk` with `sort`, `return_indices` and
   `output_indices_dtype = "int32"`: values and indices map to the two WebNN outputs without a
   cast or a sort decomposition. It is not a movement operation in the float16 passes.
+- `scan` emits one MIL `while_loop` around the converted `counted_body`
+  (`coreml_mlprogram/scan.rs`); captures and whole sequences are read from the enclosing block.
+  The converter unrolls a scan instead when a body input or output is not float32, float16 or
+  int32, when a state, slice or step output is a scalar (shape `[1]` keeps the loop), and for
+  float16 under `CoremlFloat16Precision::Exact`. A body that itself needs several
+  programs is an error; `RustNNOptions::unroll_scan` avoids it.
 
 ### LiteRT
 
@@ -369,6 +394,7 @@ Both paths retain tensor payload validation and kernel-result publication checks
 Constant dimensions must be static; runtime inputs may use bounded dynamic dimensions.
 `topK` runs in the datatype-independent movement path: equal values keep ascending index
 order and NaN ranks above every number. The draft leaves both implementation-defined.
+The interpreter has no loop: `scan` reaches it unrolled.
 Resampling shape inference floors scaled dimensions and dynamic bounds. Burn float
 resampling uses the same flooring rule as its integer path; explicit sizes override
 scales, and sampling coordinates use the actual output-to-input size ratio.

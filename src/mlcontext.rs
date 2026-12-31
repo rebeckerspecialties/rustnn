@@ -130,6 +130,12 @@ pub(crate) trait MLBackendContext<'context>: std::fmt::Debug + Send + Sync {
 pub(crate) trait MLBackendBuilder<'context, 'builder>: std::fmt::Debug + Send {
     /*async*/
     fn build(&mut self, graph: GraphInfo) -> Result<MLGraph<'context>>;
+
+    /// Whether `build` accepts the [`scan`](crate::scan)s of `graph`; otherwise the caller
+    /// unrolls them.
+    fn has_native_scan(&self, _graph: &GraphInfo) -> bool {
+        false
+    }
 }
 
 // can be made a Box<dyn better_any::Tid<'context> + 'context> for dynamic dispatch
@@ -634,6 +640,7 @@ pub struct MLContext<'context> {
     pub(crate) device: BackendDevice,
     pub(crate) bypass_allowed_data_types_checks: bool,
     pub(crate) allow_int4_uint4: bool,
+    pub(crate) unroll_scan: bool,
 }
 
 impl<'context> MLContext<'context> {
@@ -695,6 +702,7 @@ impl<'context> MLContext<'context> {
             device,
             bypass_allowed_data_types_checks: options.bypass_allowed_data_types_checks,
             allow_int4_uint4: options.allow_int4_uint4,
+            unroll_scan: options.rustnn_options.unroll_scan,
         })
     }
 
@@ -715,6 +723,7 @@ impl<'context> MLContext<'context> {
             device,
             bypass_allowed_data_types_checks: false,
             allow_int4_uint4: false,
+            unroll_scan: false,
         })
     }
     /// Whether the selected device is a GPU or NPU rather than a CPU.
@@ -961,6 +970,7 @@ mod test {
         let mut context = MLContext {
             bypass_allowed_data_types_checks: false,
             allow_int4_uint4: false,
+            unroll_scan: false,
             // All mutation methods panic, so reaching it would fail this test.
             backend: Box::new(crate::backends::DisabledContext {}),
             device: BackendDevice::LiteRt {
@@ -1015,6 +1025,7 @@ mod test {
         let mut context = MLContext {
             bypass_allowed_data_types_checks: false,
             allow_int4_uint4: false,
+            unroll_scan: false,
             backend: Box::new(crate::backends::DisabledContext {}),
             device: BackendDevice::LiteRt {
                 device_type: DeviceType::Cpu,
@@ -1038,6 +1049,7 @@ mod test {
         let context = MLContext {
             bypass_allowed_data_types_checks: false,
             allow_int4_uint4: false,
+            unroll_scan: false,
             backend: Box::new(crate::backends::DisabledContext {}),
             device: BackendDevice::LiteRt {
                 device_type: DeviceType::Cpu,

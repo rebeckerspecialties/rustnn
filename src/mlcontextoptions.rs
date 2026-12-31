@@ -135,6 +135,9 @@ pub struct RustNNOptions {
     pub ort: OrtOptions,
     /// TensorRT-RTX backend options.
     pub trtx: TrtxOptions,
+    /// Unroll every [`scan`](crate::scan) into plain operations also on the backends that have
+    /// a loop (default `false`), to compare the two.
+    pub unroll_scan: bool,
 }
 
 /// Tuning of the TensorRT-RTX backend; see `docs/integration/tensorrt.md`.

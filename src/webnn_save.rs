@@ -87,6 +87,15 @@ pub(crate) fn write_webnn_and_safetensors(
     output_names: &OutputNameOverrides,
     webnn_path: &Path,
 ) -> Result<()> {
+    // The format has no nested graphs: a scan is written as its unrolled operations.
+    let unrolled;
+    let graph_info = if graph_info.has_scan() {
+        unrolled = crate::scan::unroll(graph_info)
+            .map_err(|e| Error::GraphSaveError { source: e.into() })?;
+        &unrolled
+    } else {
+        graph_info
+    };
     // `to_graph_json_with_consts` returns `webnn_graph::ast::GraphJson`, which is the typed AST
     // (not a JSON file on disk). The name is historical; see
     // https://github.com/rustnn/webnn-graph/issues/17

@@ -24,7 +24,9 @@
 //! Initializers above the protobuf size limit are moved to an external weights blob that
 //! callers must store as [`ONNX_EXTERNAL_WEIGHTS_FILENAME`] next to the model.
 
-use crate::converters::{ConvertedGraph, ONNX_EXTERNAL_WEIGHTS_FILENAME, operand_name};
+use crate::converters::{
+    ConvertedGraph, GraphConverter, ONNX_EXTERNAL_WEIGHTS_FILENAME, operand_name,
+};
 use crate::error::GraphError;
 use crate::graph::{
     DataType, Dimension, GraphInfo, get_static_or_max_size, unpack_int4, unpack_uint4,
@@ -92,6 +94,49 @@ fn onnx_pack_external_initializer_raw_data(initializers: &mut [TensorProto]) -> 
         any = true;
     }
     any.then_some(blob)
+}
+
+/// Moves the data of `tensor` from the external weights blob back into the tensor.
+fn onnx_inline_external_data(tensor: &mut TensorProto, weights: Option<&[u8]>) -> Option<()> {
+    if tensor.external_data.is_empty() {
+        return Some(());
+    }
+    let field = |key: &str| -> Option<usize> {
+        let entry = tensor.external_data.iter().find(|entry| entry.key == key)?;
+        entry.value.parse().ok()
+    };
+    let (offset, length) = (field("offset")?, field("length")?);
+    let data = weights?.get(offset..offset.checked_add(length)?)?;
+    tensor.raw_data = data.to_vec();
+    tensor.external_data.clear();
+    tensor.data_location = Default::default();
+    Some(())
+}
+
+/// Renames every value and node of `graph` and of the graphs inside it; an empty name marks an
+/// omitted optional input and stays.
+fn onnx_rename_values(graph: &mut GraphProto, rename: &dyn Fn(&str) -> String) {
+    let apply = |name: &mut String| {
+        if !name.is_empty() {
+            *name = rename(name);
+        }
+    };
+    let values = [&mut graph.input, &mut graph.output, &mut graph.value_info];
+    for value in values.into_iter().flatten() {
+        apply(&mut value.name);
+    }
+    for tensor in &mut graph.initializer {
+        apply(&mut tensor.name);
+    }
+    for node in &mut graph.node {
+        apply(&mut node.name);
+        node.input
+            .iter_mut()
+            .chain(&mut node.output)
+            .for_each(apply);
+        let nested = node.attribute.iter_mut().filter_map(|a| a.g.as_mut());
+        nested.for_each(|graph| onnx_rename_values(graph, rename));
+    }
 }
 
 /// Converts a graph to an ONNX `ModelProto`; large initializers go to an external weights file.
@@ -2276,7 +2321,102 @@ impl OnnxConverter {
     }
 }
 
-impl crate::converters::GraphConverter for OnnxConverter {
+impl OnnxConverter {
+    /// ONNX `Scan` over the converted body, and the weights of the body for the outer graph.
+    ///
+    /// ONNX shares one namespace between a graph and its subgraphs, so every name of the body
+    /// gets a prefix. A capture becomes a reference to the outer value, which ONNX subgraphs
+    /// may read directly.
+    fn scan_node(
+        graph: &GraphInfo,
+        operation: &Operation,
+        name: &str,
+    ) -> Result<(NodeProto, Vec<TensorProto>), GraphError> {
+        // Small initializers stay in the body: they are shapes and axes, which the shape
+        // inference of the body reads.
+        const SHARED_BYTES: usize = 1024;
+
+        let failed = |reason: String| GraphError::ConversionFailed {
+            format: "onnx".to_string(),
+            reason: format!("scan: {reason}"),
+        };
+        let Operation::Scan {
+            states,
+            sequences,
+            captures,
+            body,
+            outputs,
+            ..
+        } = operation
+        else {
+            return Err(failed("expected a scan operation".to_string()));
+        };
+        let converted = Self.convert(&body.graph)?;
+        let model = ModelProto::decode(converted.data.as_slice())
+            .map_err(|e| failed(format!("cannot read the converted body: {e}")))?;
+        let mut step = model.graph.unwrap_or_default();
+        for tensor in &mut step.initializer {
+            onnx_inline_external_data(tensor, converted.weights_data.as_deref())
+                .ok_or_else(|| failed(format!("no data for constant {:?}", tensor.name)))?;
+        }
+
+        let body_name = |&id: &u32| operand_name(&body.graph, id);
+        let inputs = &body.graph.input_operands;
+        let (looped, captured) = inputs
+            .split_at_checked(states.len() + sequences.len())
+            .ok_or_else(|| failed("the body has too few inputs".to_string()))?;
+        let outer: std::collections::HashMap<String, String> = captured
+            .iter()
+            .map(body_name)
+            .zip(captures.iter().map(|&id| operand_name(graph, id)))
+            .collect();
+        let prefix = format!("{name}_{}/", outputs.first().copied().unwrap_or_default());
+        let in_order = |ids: &[u32], values: Vec<ValueInfoProto>| {
+            let find = |id| values.iter().find(|v| v.name == body_name(id)).cloned();
+            let missing = || failed("a body input or output was not converted".to_string());
+            ids.iter()
+                .map(|id| find(id).ok_or_else(missing))
+                .collect::<Result<Vec<_>, _>>()
+        };
+        step.input = in_order(looped, std::mem::take(&mut step.input))?;
+        step.output = in_order(&body.outputs, std::mem::take(&mut step.output))?;
+        onnx_rename_values(&mut step, &|value| {
+            let renamed = || format!("{prefix}{value}");
+            outer.get(value).cloned().unwrap_or_else(renamed)
+        });
+        step.name = format!("{name}_body");
+        let (weights, small) = std::mem::take(&mut step.initializer)
+            .into_iter()
+            .partition(|tensor: &TensorProto| tensor.raw_data.len() > SHARED_BYTES);
+        step.initializer = small;
+
+        let names = |ids: &[u32]| ids.iter().map(|&id| operand_name(graph, id)).collect();
+        let node = NodeProto {
+            input: names(&[states.as_slice(), sequences].concat()),
+            output: names(outputs),
+            name: name.to_string(),
+            op_type: "Scan".to_string(),
+            attribute: vec![
+                AttributeProto {
+                    name: "num_scan_inputs".to_string(),
+                    r#type: AttributeType::Int as i32,
+                    i: sequences.len() as i64,
+                    ..Default::default()
+                },
+                AttributeProto {
+                    name: "body".to_string(),
+                    r#type: AttributeType::Graph as i32,
+                    g: Some(step),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        Ok((node, weights))
+    }
+}
+
+impl GraphConverter for OnnxConverter {
     fn format(&self) -> &'static str {
         "onnx"
     }
@@ -8609,6 +8749,10 @@ impl crate::converters::GraphConverter for OnnxConverter {
                     attribute: vec![], // No attributes for Slice in opset 13+
                     ..Default::default()
                 });
+            } else if let Operation::Scan { .. } = &op {
+                let (node, weights) = Self::scan_node(graph, op, &op_name)?;
+                nodes.push(node);
+                initializers.extend(weights);
             } else if let Operation::TopK {
                 input, k, options, ..
             } = &op

@@ -117,6 +117,11 @@ impl fmt::Debug for CoremlBuilder {
 }
 
 impl<'context, 'builder> MLBackendBuilder<'context, 'builder> for CoremlBuilder {
+    // The converter unrolls the scans that cannot be a Core ML loop.
+    fn has_native_scan(&self, _graph: &GraphInfo) -> bool {
+        true
+    }
+
     fn build(&mut self, graph_info: GraphInfo) -> crate::error::Result<MLGraph<'context>> {
         let output_backings_eligible = supports_output_backings(&graph_info);
         let float16_precision = self.options.float16_precision;

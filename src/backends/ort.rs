@@ -106,6 +106,10 @@ impl fmt::Debug for OrtBuilder<'_> {
 }
 
 impl<'context, 'builder> MLBackendBuilder<'context, 'builder> for OrtBuilder<'context> {
+    fn has_native_scan(&self, _graph: &GraphInfo) -> bool {
+        true
+    }
+
     fn build(&mut self, graph_info: GraphInfo) -> crate::error::Result<MLGraph<'context>> {
         for operand in &graph_info.operands {
             if matches!(

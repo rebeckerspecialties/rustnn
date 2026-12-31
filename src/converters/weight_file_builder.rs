@@ -105,7 +105,8 @@ impl WeightFileBuilder {
         offset
     }
 
-    fn append_weight(&mut self, mil_data_type: u32, data: &[u8]) -> u64 {
+    /// Appends an entry that no operand of the graph owns; see [`entry`].
+    pub(crate) fn append_weight(&mut self, mil_data_type: u32, data: &[u8]) -> u64 {
         // Align to 64-byte boundary before writing the metadata block
         let aligned_offset = align_to(self.data.len(), ALIGNMENT);
         self.data.resize(aligned_offset, 0);
@@ -171,6 +172,15 @@ impl WeightFileBuilder {
         self.data.extend_from_slice(&FILE_VERSION.to_le_bytes()); // [4-7]  version = 2
         self.data.resize(ALIGNMENT, 0); // [8-63] zeros
     }
+}
+
+/// Data type and payload of the entry whose metadata is at `offset` of a finalized file.
+pub(crate) fn entry(file: &[u8], offset: u64) -> Option<(u32, &[u8])> {
+    let entry = file.get(usize::try_from(offset).ok()?..)?;
+    let (header, payload) = entry.split_at_checked(ALIGNMENT)?;
+    let data_type = u32::from_le_bytes(header[4..8].try_into().ok()?);
+    let size = u64::from_le_bytes(header[8..16].try_into().ok()?);
+    Some((data_type, payload.get(..usize::try_from(size).ok()?)?))
 }
 
 /// Index complete records before accepting metadata byte references. An aligned
