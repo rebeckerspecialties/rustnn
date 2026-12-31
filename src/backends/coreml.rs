@@ -113,15 +113,15 @@ impl fmt::Debug for CoremlGraph {
 /// Whether the scans of `graph` should be unrolled for this compute-unit request.
 ///
 /// Core ML plans a program that contains a `while_loop` for the CPU, all of it, also under a GPU
-/// or Neural Engine request (macOS 27.3.1). Unrolled, the same program runs on
-/// the requested unit, up to a size:
+/// or Neural Engine request (macOS 27.3.1, iOS 26.5). Unrolled, the same program runs on the
+/// requested unit, up to a size. Times are for 1024 tokens of four gated linear attention layers:
 ///
-/// - Neural Engine: 1024 tokens of four gated linear attention layers took 26 ms in unrolled
-///   chunks of 32 steps against 180 ms or more for the loop. The build time grows faster than
-///   the chunk: 1 s for 32 steps per layer, 2.4 s for 64, 29 s for 128.
-/// - GPU: a prediction deadlocks in Metal from about 45 unrolled steps per graph, because
-///   MPSGraph asks its command queue for more command buffers than it allows in flight. The
-///   limit keeps a margin.
+/// - Neural Engine: chunks of 64 steps took 29 ms on an M4 Max and 50 ms on an iPhone 12, the
+///   loop 180 ms and 270 ms. A longer chunk is not faster and builds for much longer: the first
+///   build of 64 steps took 52 s on the iPhone, one of 128 steps 29 s on the M4 Max.
+/// - GPU: a prediction deadlocks in Metal from about 45 unrolled steps per graph on the M4 Max,
+///   because MPSGraph asks its command queue for more command buffers than it allows in flight.
+///   The limit keeps a margin.
 /// - CPU: a few steps are faster without a loop around them.
 fn unrolled_scans_are_faster(device: DeviceType, graph: &GraphInfo) -> bool {
     let steps = graph.operations.iter().filter_map(|operation| {

@@ -318,7 +318,7 @@ Rules that hold for every converter:
   `gather` without index clamping; `slice_by_size` and `slice_by_index` were slower because of
   the `begin` vector they need.
 - Core ML plans a program with a `while_loop` for the CPU as a whole, under GPU and Neural Engine
-  requests too (macOS 27.3.1, `rustnn_coreml_compute_plan`). `CoremlBuilder` therefore prefers
+  requests too (macOS 27.3.1 and iOS 26.5, `rustnn_coreml_compute_plan`). `CoremlBuilder` therefore prefers
   unrolled scans for the Neural Engine up to 64 steps, for the GPU up to 32 steps in the graph,
   and for the CPU up to 16 steps. The GPU limit also avoids a deadlock: from about 45 unrolled
   steps MPSGraph waits forever for a command buffer inside the prediction.

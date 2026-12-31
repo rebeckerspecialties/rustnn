@@ -171,14 +171,48 @@ cargo run --release --features coreml-runtime --example scan_benchmark -- \
 ```
 
 `--chunk` is the length the graph is built for: longer prompts take several dispatches that hand
-the states on, so one graph serves every multiple of it. `--unroll` replaces the loop by one copy
-of its body per step. `--check` also runs the prompt token by token without a loop, compares the
+the states on, so one graph serves every multiple of it. The backend chooses between its loop and one
+copy of the body per step; `--loop` and `--unroll` force either. `--plan` measures nothing and reports
+where CoreML plans to run the operations. `--check` also runs the prompt token by token without a loop, compares the
 results and reports both speeds. `--save-onnx FILE` and `--save-coreml FILE` write the converted
 model instead.
 
 On an iPhone, build `scan_benchmark_device` like `smollm2_coreml_device` in
 [SmolLM2 on Apple devices](smollm2-on-apple-devices.md), package it without `--data`, and pass
 the same arguments with `--receipt @RECEIPT@` after `--`.
+
+Reference on Core ML, 2026-12-31: 1024 tokens through four layers of 8 heads of 64, float16, median of
+five runs in each of two processes. "Loop" ran on the CPU under every request, also on the GPU and
+Neural Engine ones, because Core ML plans any program with a `while_loop` for the CPU. "Unrolled" ran
+on the requested unit. The first build of a chunk for the Neural Engine is the slow one; the system
+keeps the compiled result.
+
+| Device | Request | Form, chunk | Build, ms | 1024 tokens, ms | Peak, MB |
+|---|---|---|---|---|---|
+| MacBook Pro M4 Max, macOS 27.3.1 | CPU | loop, 64 | 100 / 99 | 180 / 179 | 88 / 89 |
+| | | loop, 1024 | 393 / 391 | 185 / 186 | 329 / 329 |
+| | | unrolled, 64 | 1151 / 1154 | 155 / 156 | 162 / 164 |
+| | | token by token | 28 / 27 | 345 / 346 | 51 / 51 |
+| | GPU | unrolled, 8 | 161 / 161 | 198 / 197 | 740 / 740 |
+| | | token by token | 53 / 54 | 760 / 754 | 729 / 722 |
+| | Neural Engine | unrolled, 16 | 529 / 498 | 38 / 38 | 99 / 98 |
+| | | unrolled, 32 | 4272 / 1021 | 26 / 28 | 129 / 133 |
+| | | unrolled, 64 | 2377 / 2376 | 29 / 29 | 191 / 185 |
+| | | token by token | 132 / 117 | 376 / 376 | 91 / 89 |
+| iPhone 12, iOS 26.5 | CPU | loop, 64 | 173 / 169 | 269 / 269 | 112 / 112 |
+| | | loop, 256 | 313 / 302 | 275 / 275 | 170 / 170 |
+| | | unrolled, 64 | 1785 / 1774 | 226 / 227 | 177 / 177 |
+| | | token by token | 50 / 47 | 820 / 803 | 76 / 76 |
+| | GPU | unrolled, 8 | 263 / 270 | 658 / 653 | 107 / 108 |
+| | | token by token | 79 / 84 | 3564 / 3555 | 97 / 97 |
+| | Neural Engine | unrolled, 16 | 790 / 784 | 85 / 88 | 119 / 120 |
+| | | unrolled, 32 | 19086 / 1573 | 65 / 65 | 141 / 145 |
+| | | unrolled, 64 | 51671 / 3542 | 50 / 50 | 190 / 195 |
+| | | token by token | 170 / 166 | 1317 / 1291 | 113 / 113 |
+
+With `--check`, every form stays within 8.4e-3 of the token-by-token run in float16; the unrolled forms
+on the Neural Engine equal it. Unrolled chunks of 16 deadlock on the GPU of the M4 Max and complete on
+the iPhone 12.
 
 ### Routed mixture-of-experts layer
 
