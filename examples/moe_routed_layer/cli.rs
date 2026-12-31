@@ -104,9 +104,14 @@ struct Args {
     /// Comma separated subset of scenarios: decode, prefill, prefill-skew, prefill-random, ties.
     #[arg(long)]
     scenarios: Option<String>,
-    /// Comma separated subset of strategies by name.
+    /// Comma separated subset of strategies by name. `graph-dense-conv` and `graph-ideal` run
+    /// only when named.
     #[arg(long)]
     strategies: Option<String>,
+    /// Also report where Core ML plans to run each graph. Core ML prepares the graphs again for
+    /// it, after the measurement.
+    #[arg(long)]
+    plan: bool,
     /// Write the JSON report here as well as printing the table.
     #[arg(long)]
     json: Option<PathBuf>,
@@ -136,7 +141,8 @@ fn timing(mut samples: Vec<f64>) -> Timing {
 #[derive(Serialize, Debug, Clone)]
 struct StrategyReport {
     name: String,
-    /// `kernel` (host stand-in for a device kernel) or `graph` (WebNN through MLContext).
+    /// `kernel` (host stand-in for a device kernel), `graph` (WebNN through MLContext) or
+    /// `bound` (a graph with fixed routing, whose output is not checked).
     kind: &'static str,
     /// Selection is a valid top-k of the router scores and the output matches the reference
     /// evaluated with this strategy's own routing.
@@ -158,6 +164,8 @@ struct StrategyReport {
     /// Backend-reported I/O counter deltas for one step, when the backend reports any.
     #[serde(skip_serializing_if = "Option::is_none")]
     backend_statistics_per_step: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plan: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     failure: Option<String>,
 }
@@ -339,6 +347,7 @@ fn kernel_report(
         counters: serde_json::to_value(&counters)?,
         timing,
         backend_statistics_per_step: None,
+        plan: None,
         failure: verdict.failure,
     })
 }
@@ -369,10 +378,16 @@ fn graph_report(
     let routing = strategy.routing(context)?;
     let counters: GraphCounters = strategy.counters();
     let limits = Limits::of(precision);
-    let verdict = verify(fixture, reference_routing, limits, &routing, &y);
+    let mut verdict = verify(fixture, reference_routing, limits, &routing, &y);
+    let bound = strategy.name() == graphs::IDEAL;
+    if bound {
+        // Only its routing is that of the layer.
+        verdict.correct = verdict.selection_valid;
+        verdict.failure = None;
+    }
     Ok(StrategyReport {
         name: strategy.name().to_string(),
-        kind: "graph",
+        kind: if bound { "bound" } else { "graph" },
         correct: verdict.correct,
         ids_match_reference: verdict.ids_match_reference,
         selection_valid: verdict.selection_valid,
@@ -386,6 +401,7 @@ fn graph_report(
         counters: serde_json::to_value(&counters)?,
         timing: timing(samples),
         backend_statistics_per_step: statistics_delta(before, after, iterations as u64),
+        plan: args.plan.then(|| graphs::plan(strategy)).flatten(),
         failure: verdict.failure,
     })
 }
@@ -407,6 +423,7 @@ fn failed(name: &str, kind: &'static str, error: &anyhow::Error) -> StrategyRepo
         counters: Value::Null,
         timing: timing(vec![f64::NAN]),
         backend_statistics_per_step: None,
+        plan: None,
         failure: Some(format!("{error:#}")),
     }
 }
@@ -461,10 +478,13 @@ fn run_scenario(
         )?);
     }
     let tokens = scenario.tokens;
-    for name in graphs::GRAPH_STRATEGIES {
-        if !wanted(name) {
-            continue;
-        }
+    let named = graphs::NAMED_STRATEGIES
+        .into_iter()
+        .filter(|name| args.strategies.is_some() && wanted(name));
+    let listed = graphs::GRAPH_STRATEGIES
+        .into_iter()
+        .filter(|name| wanted(name));
+    for name in listed.chain(named) {
         // A backend that cannot build or run one strategy is itself a result worth keeping.
         let report = graphs::build(name, context, precision, layer, tokens, bucket).and_then(
             |mut strategy| {
@@ -802,6 +822,39 @@ mod tests {
             for key in ["boundary_read_bytes", "boundary_write_bytes"] {
                 assert_eq!(bytes(&half, key) * 2, bytes(&wide, key), "{name} {key}");
             }
+        }
+    }
+
+    /// On Core ML, whose float16 matmul rounds while it accumulates; Burn's does not.
+    #[test]
+    #[cfg(all(feature = "coreml-runtime", target_vendor = "apple"))]
+    fn float16_graphs_route_with_float32_scores() {
+        let mut args = small_args("softmax-over-topk");
+        args.target.backend = "coreml".to_string();
+        args.target.precision = "f16".to_string();
+        (args.dim, args.hidden, args.experts, args.k) = (1024, 8, 32, 8);
+        args.scenarios = Some("prefill-random".to_string());
+        args.strategies = Some("graph-dense-all".to_string());
+        let report = run(&args).unwrap();
+        let s = strategy(&report, "prefill-random", "graph-dense-all");
+        // The rounding of the weights to float16, not of the 1024 products behind a score.
+        let error = s["weight_max_abs_error"].as_f64().unwrap();
+        assert!(error < 1e-3, "{error}");
+    }
+
+    #[test]
+    #[cfg(feature = "burn-cpu-runtime")]
+    fn named_strategies_run_only_on_request() {
+        let mut args = small_args("softmax-over-topk");
+        args.strategies = Some("graph-dense-conv,graph-ideal".to_string());
+        let report = run(&args).unwrap();
+        for scenario in report["scenarios"].as_array().unwrap() {
+            let strategies = scenario["strategies"].as_array().unwrap();
+            let kinds: Vec<_> = strategies.iter().map(|s| &s["kind"]).collect();
+            assert_eq!(kinds, [&json!("graph"), &json!("bound")]);
+            // The convolutions compute the layer; the bound only routes like it.
+            assert_eq!(strategies[0]["correct"], json!(true), "{strategies:?}");
+            assert_eq!(strategies[1]["selection_valid"], json!(true));
         }
     }
 

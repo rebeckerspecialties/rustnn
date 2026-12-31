@@ -36,7 +36,8 @@ use rustnn::mlcontext::{
 use rustnn::mlcontextoptions::{CoremlCompileRoute, RustNNOptions};
 use rustnn::operator_enums::MLOperandDataType;
 use rustnn::operator_options::{
-    MLCumulativeSumOptions, MLDimension, MLGatherOptions, MLReduceOptions, MLTransposeOptions,
+    MLConv2dOptions, MLCumulativeSumOptions, MLDimension, MLGatherOptions, MLReduceOptions,
+    MLScatterOptions, MLTransposeOptions,
 };
 
 use super::kernels::expert_order;
@@ -83,6 +84,48 @@ pub trait Strategy {
     /// Routing of the last step, read for verification only (not metered).
     fn routing(&mut self, context: &mut MLContext) -> Result<Routing>;
     fn counters(&self) -> GraphCounters;
+    /// The graphs of one step, by role.
+    fn graphs(&self) -> Vec<(&'static str, &MLGraph<'_>)>;
+}
+
+/// Where Core ML plans to run a graph: the number of operations per device, the devices of
+/// `topk`, and the estimated share of the cost per device.
+#[cfg(feature = "coreml-runtime")]
+pub fn plan(strategy: &dyn Strategy) -> Option<serde_json::Value> {
+    use std::collections::BTreeMap;
+    let mut graphs = serde_json::Map::new();
+    for (role, graph) in strategy.graphs() {
+        let placements = match graph.rustnn_coreml_compute_plan()? {
+            Ok(placements) => placements,
+            Err(error) => {
+                graphs.insert(role.into(), error.to_string().into());
+                continue;
+            }
+        };
+        let mut devices = BTreeMap::<&str, u32>::new();
+        let mut cost = BTreeMap::<&str, f64>::new();
+        let mut operators = BTreeMap::<String, u32>::new();
+        for placement in &placements {
+            let Some(device) = placement.preferred else {
+                continue;
+            };
+            *devices.entry(device).or_default() += 1;
+            *cost.entry(device).or_default() += placement.cost.unwrap_or(0.0);
+            let operator = format!("{} on {device}", placement.operator);
+            *operators.entry(operator).or_default() += 1;
+        }
+        graphs.insert(
+            role.into(),
+            serde_json::json!({ "operations": devices, "cost": cost, "operators": operators }),
+        );
+    }
+    Some(graphs.into())
+}
+
+#[cfg(not(feature = "coreml-runtime"))]
+pub fn plan(strategy: &dyn Strategy) -> Option<serde_json::Value> {
+    strategy.graphs();
+    None
 }
 
 /// Where the graphs run and in which type.
@@ -263,16 +306,24 @@ fn tensor(
 }
 
 /// `logits -> topK -> routing weights`; returns `(ids, weights)`, both `[tokens, k]`.
+///
+/// The router works in float32 whatever the graph's type: accumulating `dim` products in float16
+/// moved routing weights by 1e-2. It is one small matmul. On Core ML it pays twice: `topk` runs
+/// on the CPU only, and with a float16 router Core ML kept the experts there as well.
 fn router(
     builder: &mut MLGraphBuilder,
     precision: Precision,
     layer: &MoeLayer,
     x: MLOperand,
 ) -> Result<(MLOperand, MLOperand)> {
-    let weights = precision.constant(builder, &[layer.dim, layer.experts], &layer.router)?;
+    let x = match precision {
+        Precision::F16 => builder.cast(x, MLOperandDataType::Float32)?,
+        Precision::F32 => x,
+    };
+    let weights = Precision::F32.constant(builder, &[layer.dim, layer.experts], &layer.router)?;
     let logits = builder.matmul(x, weights)?;
     let k = layer.k as u32;
-    Ok(match layer.norm {
+    let (ids, weights) = match layer.norm {
         RouterNorm::SoftmaxOverTopK => {
             let selected = builder.top_k(logits, k)?;
             (selected[1], builder.softmax(selected[0], 1)?)
@@ -295,6 +346,10 @@ fn router(
             )?;
             (selected[1], builder.div(selected[0], sum)?)
         }
+    };
+    Ok(match precision {
+        Precision::F16 => (ids, builder.cast(weights, MLOperandDataType::Float16)?),
+        Precision::F32 => (ids, weights),
     })
 }
 
@@ -485,6 +540,9 @@ impl<'context> DenseAll<'context> {
 }
 
 impl Strategy for DenseAll<'_> {
+    fn graphs(&self) -> Vec<(&'static str, &MLGraph<'_>)> {
+        vec![("layer", &self.inner.graph)]
+    }
     fn name(&self) -> &'static str {
         "graph-dense-all"
     }
@@ -499,6 +557,215 @@ impl Strategy for DenseAll<'_> {
             experts_evaluated: self.experts,
             expert_rows_computed: self.experts * self.inner.tokens,
             expert_rows_needed: self.inner.tokens * self.inner.k,
+            weight_bytes_materialized_if_copied: 0,
+            passes: 1,
+        }
+    }
+}
+
+/// Every expert for every token as convolutions, the form the Neural Engine runs.
+///
+/// With the experts side by side in the channels, `gate` and `up` are 1x1 convolutions and
+/// `down` is one with a group per expert. The routing weights, scattered over all experts, are
+/// zero for those a token did not select, so a sum over the experts replaces the selection.
+pub struct DenseConv<'context> {
+    inner: SingleGraph<'context>,
+    experts: usize,
+}
+
+/// The largest extent of a dimension that the Neural Engine accepts.
+const LARGEST_EXTENT: usize = 16384;
+
+impl<'context> DenseConv<'context> {
+    pub fn new(
+        context: &mut MLContext<'context>,
+        precision: Precision,
+        layer: &MoeLayer,
+        tokens: usize,
+    ) -> Result<Self> {
+        let inner = SingleGraph::build(
+            context,
+            precision,
+            layer,
+            tokens,
+            |builder, x, ids, weights| {
+                dense_conv_body(builder, precision, layer, tokens, x, ids, weights)
+            },
+        )
+        .context("building the dense-conv graph")?;
+        Ok(Self {
+            inner,
+            experts: layer.experts,
+        })
+    }
+}
+
+fn dense_conv_body(
+    builder: &mut MLGraphBuilder,
+    precision: Precision,
+    layer: &MoeLayer,
+    tokens: usize,
+    x: MLOperand,
+    ids: MLOperand,
+    weights: MLOperand,
+) -> Result<MLOperand> {
+    let (dim, hidden, experts) = (layer.dim, layer.hidden, layer.experts);
+    let zeros = vec![0.0; tokens * experts];
+    let none = precision.constant(builder, &[tokens, experts], &zeros)?;
+    let along = MLScatterOptions {
+        axis: 1,
+        ..Default::default()
+    };
+    let share = builder.scatter_elements_with_options(none, ids, weights, along)?;
+    let share = builder.transpose(share)?;
+    let columns = builder.transpose(x)?;
+    let columns = builder.reshape(columns, dims(&[1, dim, 1, tokens]))?;
+
+    let block = (LARGEST_EXTENT / dim.max(hidden)).clamp(1, experts);
+    let mut total = None;
+    for first in (0..experts).step_by(block) {
+        let count = block.min(experts - first);
+        // `[experts, inputs, outputs]` to filters `[experts * outputs, inputs, 1, 1]`.
+        let filter =
+            |builder: &mut MLGraphBuilder, values: &[f32], [inputs, outputs]: [usize; 2]| {
+                let values = &values[first * inputs * outputs..][..count * inputs * outputs];
+                let mut filter = vec![0.0; values.len()];
+                for (expert, values) in values.chunks_exact(inputs * outputs).enumerate() {
+                    for (input, row) in values.chunks_exact(outputs).enumerate() {
+                        for (output, &value) in row.iter().enumerate() {
+                            filter[(expert * outputs + output) * inputs + input] = value;
+                        }
+                    }
+                }
+                precision.constant(builder, &[count * outputs, inputs, 1, 1], &filter)
+            };
+        let gate = filter(builder, &layer.gate, [dim, hidden])?;
+        let up = filter(builder, &layer.up, [dim, hidden])?;
+        let down = filter(builder, &layer.down, [hidden, dim])?;
+        let gated = builder.conv2d(columns, gate)?;
+        let sigmoid = builder.sigmoid(gated)?;
+        let silu = builder.mul(gated, sigmoid)?;
+        let raised = builder.conv2d(columns, up)?;
+        let raised = builder.mul(silu, raised)?;
+        let per_expert = MLConv2dOptions {
+            groups: count as u32,
+            ..Default::default()
+        };
+        let out = builder.conv2d_with_options(raised, down, per_expert)?;
+        let out = builder.reshape(out, dims(&[1, count, dim, tokens]))?;
+        let share = builder.slice(share, &[first as u32, 0], &dims(&[count, tokens]))?;
+        let share = builder.reshape(share, dims(&[1, count, 1, tokens]))?;
+        let out = builder.mul(out, share)?;
+        let sum = builder.reduce_sum_with_options(
+            out,
+            MLReduceOptions {
+                axes: Some(vec![1]),
+                keep_dimensions: false,
+                ..Default::default()
+            },
+        )?;
+        total = Some(match total {
+            Some(total) => builder.add(total, sum)?,
+            None => sum,
+        });
+    }
+    let total = builder.reshape(total.context("no experts")?, dims(&[dim, tokens]))?;
+    Ok(builder.transpose(total)?)
+}
+
+impl Strategy for DenseConv<'_> {
+    fn name(&self) -> &'static str {
+        "graph-dense-conv"
+    }
+    fn graphs(&self) -> Vec<(&'static str, &MLGraph<'_>)> {
+        vec![("layer", &self.inner.graph)]
+    }
+    fn step(&mut self, context: &mut MLContext, x: &[f32], meter: &mut Meter) -> Result<Vec<f32>> {
+        self.inner.step(context, x, meter)
+    }
+    fn routing(&mut self, context: &mut MLContext) -> Result<Routing> {
+        self.inner.routing(context)
+    }
+    fn counters(&self) -> GraphCounters {
+        GraphCounters {
+            experts_evaluated: self.experts,
+            expert_rows_computed: self.experts * self.inner.tokens,
+            expert_rows_needed: self.inner.tokens * self.inner.k,
+            weight_bytes_materialized_if_copied: 0,
+            passes: 1,
+        }
+    }
+}
+
+/// A bound for a native grouped or indexed matmul, not a way to run the layer.
+///
+/// Router, inputs and outputs are those of the layer, and the experts multiply exactly
+/// `tokens * k` rows, but which rows go to which expert is fixed when the graph is built. That is
+/// the time left when routing the rows and selecting the weights cost nothing.
+pub struct Ideal<'context> {
+    inner: SingleGraph<'context>,
+    experts: usize,
+}
+
+impl<'context> Ideal<'context> {
+    pub fn new(
+        context: &mut MLContext<'context>,
+        precision: Precision,
+        layer: &MoeLayer,
+        tokens: usize,
+    ) -> Result<Self> {
+        let (k, dim, hidden) = (layer.k, layer.dim, layer.hidden);
+        let rows = tokens * k;
+        // As many experts as divide the rows evenly.
+        let experts = (1..=layer.experts.min(rows))
+            .rev()
+            .find(|experts| rows.is_multiple_of(*experts))
+            .unwrap_or(1);
+        let inner = SingleGraph::build(
+            context,
+            precision,
+            layer,
+            tokens,
+            |builder, x, _, weights| {
+                let block = experts * dim * hidden;
+                let constant = |builder: &mut MLGraphBuilder, values: &[f32], shape: [usize; 3]| {
+                    precision.constant(builder, &shape, &values[..block])
+                };
+                let gate = constant(builder, &layer.gate, [experts, dim, hidden])?;
+                let up = constant(builder, &layer.up, [experts, dim, hidden])?;
+                let down = constant(builder, &layer.down, [experts, hidden, dim])?;
+                let all = builder.reshape(x, dims(&[tokens, 1, dim]))?;
+                let all = builder.expand(all, dims(&[tokens, k, dim]))?;
+                let all = builder.reshape(all, dims(&[experts, rows / experts, dim]))?;
+                let out = expert_ffn(builder, all, gate, up, down)?;
+                let out = builder.reshape(out, dims(&[tokens, k, dim]))?;
+                weighted_sum(builder, out, weights, tokens, k)
+            },
+        )
+        .context("building the ideal graph")?;
+        Ok(Self { inner, experts })
+    }
+}
+
+impl Strategy for Ideal<'_> {
+    fn name(&self) -> &'static str {
+        IDEAL
+    }
+    fn graphs(&self) -> Vec<(&'static str, &MLGraph<'_>)> {
+        vec![("layer", &self.inner.graph)]
+    }
+    fn step(&mut self, context: &mut MLContext, x: &[f32], meter: &mut Meter) -> Result<Vec<f32>> {
+        self.inner.step(context, x, meter)
+    }
+    fn routing(&mut self, context: &mut MLContext) -> Result<Routing> {
+        self.inner.routing(context)
+    }
+    fn counters(&self) -> GraphCounters {
+        let needed = self.inner.tokens * self.inner.k;
+        GraphCounters {
+            experts_evaluated: self.experts,
+            expert_rows_computed: needed,
+            expert_rows_needed: needed,
             weight_bytes_materialized_if_copied: 0,
             passes: 1,
         }
@@ -549,6 +816,9 @@ impl<'context> GatherMatmul<'context> {
 }
 
 impl Strategy for GatherMatmul<'_> {
+    fn graphs(&self) -> Vec<(&'static str, &MLGraph<'_>)> {
+        vec![("layer", &self.inner.graph)]
+    }
     fn name(&self) -> &'static str {
         "graph-gather-matmul"
     }
@@ -738,6 +1008,9 @@ fn binned_body(
 }
 
 impl Strategy for BinnedMatmul<'_> {
+    fn graphs(&self) -> Vec<(&'static str, &MLGraph<'_>)> {
+        vec![("layer", &self.inner.graph)]
+    }
     fn name(&self) -> &'static str {
         "graph-binned-matmul"
     }
@@ -872,6 +1145,13 @@ impl<'context> SplitGrouped<'context> {
 }
 
 impl Strategy for SplitGrouped<'_> {
+    fn graphs(&self) -> Vec<(&'static str, &MLGraph<'_>)> {
+        vec![
+            ("router", &self.router_graph),
+            ("experts", &self.expert_graph),
+        ]
+    }
+
     fn name(&self) -> &'static str {
         "graph-split-grouped"
     }
@@ -982,6 +1262,13 @@ pub const GRAPH_STRATEGIES: [&str; 4] = [
     "graph-split-grouped",
 ];
 
+/// Built only when `--strategies` names them. The convolutions suit the Neural Engine; on Core ML's
+/// CPU they accumulate in float16 and exceed the float16 limit.
+pub const NAMED_STRATEGIES: [&str; 2] = ["graph-dense-conv", IDEAL];
+
+/// The bound that [`Ideal`] measures; its output is not the output of the layer.
+pub const IDEAL: &str = "graph-ideal";
+
 /// Builds one graph strategy by name; `bucket` only matters to the split strategy.
 ///
 /// `graph-binned-matmul:N` sets the bin width, which is [`default_bin`] otherwise.
@@ -999,6 +1286,8 @@ pub fn build<'context>(
     };
     Ok(match name {
         "graph-dense-all" => Box::new(DenseAll::new(context, precision, layer, tokens)?),
+        IDEAL => Box::new(Ideal::new(context, precision, layer, tokens)?),
+        "graph-dense-conv" => Box::new(DenseConv::new(context, precision, layer, tokens)?),
         "graph-gather-matmul" => Box::new(GatherMatmul::new(context, precision, layer, tokens)?),
         "graph-binned-matmul" => {
             let bin = width.unwrap_or_else(|| default_bin(tokens, layer.k, layer.experts));
