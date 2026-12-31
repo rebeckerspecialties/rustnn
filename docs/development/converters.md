@@ -295,6 +295,12 @@ Rules that hold for every converter:
 
 - Spatial operations are NHWC. `is_spatial_op` marks operands whose layout changes; filters are
   transposed to OHWI and boundary tensors are transposed by the backend at run time.
+- A zero padding emits no `PAD` node.
+- A softmax whose output the rewrite relaid is written into its declared layout by a single
+  transpose.
+- A rank-changing reshape of a relaid operand restores the WebNN order with one `TRANSPOSE`
+  (NHWC to NCHW before the flatten). A reshape whose input is already a graph transpose's
+  output is left alone: the rewrite folds the relayout into that transpose.
 - The converter rejects unsupported operation/data-type combinations; the runtime can impose
   further kernel restrictions. See the shared
   [LiteRT guide](https://rustnn.github.io/rustnn/integration/litert/) and generated support report
@@ -337,7 +343,7 @@ inference.
 
 | Backend | Dump | Inspect |
 |---|---|---|
-| ONNX Runtime | `RUSTNN_ONNX_DUMP_DIR=<dir>` writes each converted model to `debug_webnn_onnx.onnx` (overwriting the previous dump) | `python -c "import onnx; print(onnx.load('<file>'))"` or Netron |
+| ONNX Runtime | `RUSTNN_ONNX_DUMP_DIR=<dir>` writes each converted model to `debug_webnn_onnx.onnx` and its external weights, when it has any, to `rustnn_external_weights.data` (overwriting the previous dump) | `python -c "import onnx; print(onnx.load('<file>'))"` or Netron |
 | TensorRT-RTX | `TRTX_JSON_DUMP_PATH=<dir>` writes the layer graph of each engine; `RUSTNN_TRTX_LOG_VERBOSITY=verbose` for the builder log | look for the layer that consumes the operand; Myelin-fused layers print as `__myl_...` |
 | CoreML | `ConvertedGraph::data` and `weights_data` | `coremltools` or Xcode |
 | LiteRT | Write `ConvertedGraph::data` to `model.tflite` | `flatc --json` with `protos/tflite/schema.fbs`, or the TFLite visualizer |

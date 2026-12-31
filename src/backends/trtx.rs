@@ -31,12 +31,7 @@ use trtx::Refitter;
 use trtx::host_memory::HostMemory;
 
 use crate::GraphInfo;
-use crate::backends::caching::CacheResult;
-#[cfg(not(feature = "zstd-cache-compression"))]
-use crate::backends::caching::DefaultCache as TrtxCache;
-use crate::backends::caching::PersistentCache;
-#[cfg(feature = "zstd-cache-compression")]
-use crate::backends::caching::ZstdCompressedFileCache as TrtxCache;
+use crate::backends::caching::{ArtifactCache, CacheResult, PersistentCache};
 use crate::converters::TrtxConverter;
 use crate::converters::trtx_logger as LOGGER;
 use crate::error::Error;
@@ -269,6 +264,28 @@ impl std::fmt::Debug for TrtxGraph<'_> {
     }
 }
 
+// SAFETY: `TrtxGraph` exclusively owns its TensorRT engine/execution context
+// (kept alive by an `Arc`), captured CUDA graphs and stream, and is `!Sync`, so a
+// move never permits concurrent use. Safety depends on these invariants:
+// - bind the CUDA context to the calling thread in every entry point, incl. `Drop`;
+// - use the stream/engine from one thread at a time and don't share or hand
+//   those handles to another owner;
+// - don't register stream callbacks/host functions that assume the enqueuing
+//   thread or capture thread-local state.
+// TensorRT's own callbacks (`DebugListener`, `Profiler`, `ErrorRecorder`) are
+// `Send + Sync` and unaffected.
+unsafe impl Send for TrtxGraph<'_> {}
+
+impl Drop for TrtxGraph<'_> {
+    fn drop(&mut self) {
+        // TensorRT and CUDA release device resources in their destructors, so the
+        // context must be current on whichever thread drops the graph.
+        if let Err(error) = self.cuda_stream.context().bind_to_thread() {
+            warn!("Failed to bind the CUDA context while dropping a TensorRT graph: {error}");
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct TrtxTensor {
     // todo: make all allocs owned by backend, only have view here
@@ -428,9 +445,11 @@ impl std::fmt::Debug for TrtxBuilder<'_> {
 
 const SOURCE_HASH: &str = include_str!(concat!(env!("OUT_DIR"), "/source_hash.txt"));
 
-static ENGINE_CACHE: LazyLock<CacheResult<TrtxCache>> = LazyLock::new(|| TrtxCache::new("trtx"));
+static ENGINE_CACHE: LazyLock<CacheResult<ArtifactCache>> =
+    LazyLock::new(|| ArtifactCache::new("trtx"));
 #[cfg(not(feature = "trtx-enterprise"))]
-static JIT_CACHE: LazyLock<CacheResult<TrtxCache>> = LazyLock::new(|| TrtxCache::new("trtx-jit"));
+static JIT_CACHE: LazyLock<CacheResult<ArtifactCache>> =
+    LazyLock::new(|| ArtifactCache::new("trtx-jit"));
 
 #[cfg(not(feature = "trtx-enterprise"))]
 static TRTX_RUNTIME_CACHE: LazyLock<Mutex<HashMap<String, Arc<trtx::RuntimeCache>>>> =
