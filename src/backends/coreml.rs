@@ -81,6 +81,14 @@ impl CoremlGraph {
         self.model.load_diagnostics()
     }
 
+    pub(crate) fn compute_plan(
+        &self,
+    ) -> crate::error::Result<Vec<crate::executors::coreml::CoremlPlacement>> {
+        self.model
+            .compute_plan()
+            .map_err(|e| Error::GraphBuildError { source: e.into() })
+    }
+
     /// Replace the carried state with a fresh zero-initialized one. No-op without states.
     pub(crate) fn reset_state(&mut self) -> crate::error::Result<()> {
         if self.state.is_some() {

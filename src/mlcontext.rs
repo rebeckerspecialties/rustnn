@@ -332,6 +332,19 @@ impl<'context> MLGraph<'context> {
         }
     }
 
+    /// Where CoreML plans to run each operation, the ones inside a loop included (rustnn
+    /// extension). `None` for other backends.
+    ///
+    /// `MLComputePlan` prepares the model a second time, so keep the call out of measurements.
+    #[cfg(feature = "coreml-runtime")]
+    pub fn rustnn_coreml_compute_plan(
+        &self,
+    ) -> Option<Result<Vec<crate::executors::coreml::CoremlPlacement>>> {
+        self.backend
+            .as_coreml_model()
+            .map(|graph| graph.compute_plan())
+    }
+
     /// Reset the state the backend carries between dispatches to zeros (rustnn extension).
     ///
     /// CoreML graphs built with `CoremlOptions::carried_state_pairs` or

@@ -13,7 +13,8 @@
 //! `steps / chunk` dispatches that hand the states on. `--unroll --chunk 1` is a prompt fed
 //! token by token without a loop, which WebNN can do today; `--check` runs it as well and
 //! compares the results. Peak memory is that of the process so far, so compare the memory of
-//! two forms in two processes.
+//! two forms in two processes. `--plan` measures nothing and reports instead where CoreML plans to
+//! run the operations, those inside the loop included.
 //!
 //! `scan_benchmark_device.rs` is the same program for the iOS app host.
 
@@ -49,6 +50,7 @@ struct Arguments {
     save_onnx: Option<String>,
     save_coreml: Option<String>,
     receipt: Option<String>,
+    plan: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -85,6 +87,7 @@ fn arguments() -> Result<Arguments> {
         save_onnx: None,
         save_coreml: None,
         receipt: None,
+        plan: false,
     };
     let mut arguments = std::env::args().skip(1);
     while let Some(name) = arguments.next() {
@@ -118,6 +121,7 @@ fn arguments() -> Result<Arguments> {
             "--save-onnx" => parsed.save_onnx = Some(value()?),
             "--save-coreml" => parsed.save_coreml = Some(value()?),
             "--receipt" => parsed.receipt = Some(value()?),
+            "--plan" => parsed.plan = true,
             other => return Err(format!("unknown argument {other}").into()),
         }
     }
@@ -283,7 +287,7 @@ fn read(context: &mut MLContext, tensor: &MLTensor, half: bool, values: &mut [f3
     Ok(())
 }
 
-fn run(a: &Arguments) -> Result<(Vec<f32>, serde_json::Value)> {
+fn context(a: &Arguments) -> Result<(MLContext<'static>, String)> {
     let mut tuning = RustNNOptions::default();
     tuning.unroll_scan = a.unroll;
     let (accelerated, power) = match a.device {
@@ -294,8 +298,13 @@ fn run(a: &Arguments) -> Result<(Vec<f32>, serde_json::Value)> {
     let options = MLContextOptions::new(power, accelerated)
         .with_rustnn_backend_hint(a.backend)
         .with_rustnn_options(tuning);
-    let mut context = MLContext::create(&options)?;
+    let context = MLContext::create(&options)?;
     let device = format!("{:?}", context.rustnn_device());
+    Ok((context, device))
+}
+
+fn run(a: &Arguments) -> Result<(Vec<f32>, serde_json::Value)> {
+    let (mut context, device) = context(a)?;
     let (graph, recorded) = author(a, MLGraphBuilder::new(&mut context)?)?;
     let start = Instant::now();
     let mut graph = MLGraphBuilder::new(&mut context)?.build_graph_info(graph)?;
@@ -384,8 +393,43 @@ fn peak_memory() -> f64 {
     usage.ru_maxrss as f64 * unit / 1e6
 }
 
+/// Counts the operations that CoreML plans for each device, by enclosing block and operator.
+fn plan(a: &Arguments) -> Result<serde_json::Value> {
+    let (mut context, _) = context(a)?;
+    let (graph, _) = author(a, MLGraphBuilder::new(&mut context)?)?;
+    let graph = MLGraphBuilder::new(&mut context)?.build_graph_info(graph)?;
+    planned(&graph)
+}
+
+#[cfg(feature = "coreml-runtime")]
+fn planned(graph: &rustnn::mlcontext::MLGraph) -> Result<serde_json::Value> {
+    let placements = graph
+        .rustnn_coreml_compute_plan()
+        .ok_or("only CoreML has a compute plan")??;
+    let mut devices = std::collections::BTreeMap::<String, u32>::new();
+    let mut operators = std::collections::BTreeMap::<String, u32>::new();
+    for placement in &placements {
+        let depth = placement.block.matches('/').count();
+        let place = if depth == 0 { "outside" } else { "in the loop" };
+        let device = placement.preferred.unwrap_or("none");
+        let supported = placement.supported.join("+");
+        *devices.entry(format!("{place}: {device}")).or_default() += 1;
+        let key = format!("{place}: {} on {device} of {supported}", placement.operator);
+        *operators.entry(key).or_default() += 1;
+    }
+    Ok(serde_json::json!({ "devices": devices, "operators": operators }))
+}
+
+#[cfg(not(feature = "coreml-runtime"))]
+fn planned(_: &rustnn::mlcontext::MLGraph) -> Result<serde_json::Value> {
+    Err("only CoreML has a compute plan".into())
+}
+
 /// Runs the benchmark; with `--check` also token by token without a loop.
 fn measure(a: &Arguments) -> Result<serde_json::Value> {
+    if a.plan {
+        return Ok(serde_json::json!({ "plan": plan(a)? }));
+    }
     let (result, report) = run(a)?;
     if !a.check {
         return Ok(serde_json::json!({ "run": report }));
