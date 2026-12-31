@@ -57,6 +57,11 @@ It helps investigate sustained CPU thermal throttling without attributing that t
 an unobserved GPU/Neural Engine workload. Neither a successful policy nor this diagnostic
 establishes placement, energy savings or prediction-time fallback; use separate device traces.
 
+`graph.rustnn_coreml_compute_plan()` returns Core ML's plan (`MLComputePlan`, macOS 14.4 and
+iOS 17.4): for every MIL operation the planned device, the devices that could run it and its
+estimated cost, with the operations inside a `while_loop` listed under the loop. It is a plan, not
+a trace, and Core ML prepares the model again to make it, so keep the call out of measurements.
+
 ## How a graph runs
 
 1. The converter lowers the graph to MIL programs. Rank-0 operands are promoted to `[1]` at the

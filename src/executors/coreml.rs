@@ -50,6 +50,9 @@ use crate::runtime_checks::{RuntimeShapeState, TensorKind, validate_shape_data_l
 
 #[path = "coreml_input_views.rs"]
 pub(crate) mod input_views;
+#[path = "coreml_plan.rs"]
+mod plan;
+pub use plan::CoremlPlacement;
 #[path = "coreml_tensor.rs"]
 mod tensor_storage;
 pub(crate) use tensor_storage::{CoremlTensorBinding, CoremlTensorStorage, run_coreml_tensors};
