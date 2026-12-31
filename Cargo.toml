@@ -333,6 +333,12 @@ path = "examples/smollm2_device.rs"
 crate-type = ["staticlib"]
 required-features = ["native-examples"]
 
+[[example]]
+name = "moe_device"
+path = "examples/moe_device.rs"
+crate-type = ["staticlib"]
+required-features = ["native-examples"]
+
 [lib]
 name = "rustnn"
 crate-type = ["rlib"]

@@ -156,7 +156,7 @@ The selection order and the per-backend requirements are described in [Backends]
 
 ### Routed mixture-of-experts layer
 
-`examples/moe_routed_layer.rs` runs one mixture-of-experts feed-forward block (router,
+`examples/moe_routed_layer` runs one mixture-of-experts feed-forward block (router,
 `topK`, the selected SwiGLU experts, weighted output) several ways and checks each against a
 scalar reference. `topK` is the draft operation of
 [webnn#987](https://github.com/webmachinelearning/webnn/pull/987).
@@ -189,9 +189,15 @@ device kernel.
 ```bash
 make benchmark-moe                                   # automatic backend
 make benchmark-moe MOE_BACKEND=onnx MOE_ARGS="--experts 32 --k 8 --dim 1024 --hidden 512 --tokens 64"
-make benchmark-moe MOE_BACKEND=coreml MOE_ARGS="--accelerated --json target/moe-coreml.json"
+make benchmark-moe MOE_BACKEND=coreml MOE_ARGS="--device gpu --json target/moe-coreml.json"
 make test-moe-benchmark
 ```
+
+`--device cpu|gpu|npu` sets the WebNN hints. `--precision auto|f16|f32` is the type of the
+graphs, their inputs and their outputs: `auto` takes float16 on CoreML, MIGraphX, TensorRT-RTX
+and every GPU or NPU, and float32 elsewhere. Each type has its own error limits, listed in the
+report. [Mixture of experts on devices](moe-on-devices.md) has the commands for a Mac, an
+iPhone, MIGraphX and TensorRT-RTX.
 
 Burn CPU is a reference interpreter: keep `--dim`, `--hidden` and `--tokens` small there.
 `--norm` selects the routing weights (`softmax-over-topk`, `softmax-then-topk`,
@@ -200,7 +206,7 @@ incorrect; a strategy a backend cannot build is reported as failed with its erro
 
 #### A published MoE checkpoint
 
-`examples/moe_granite.rs` runs the same kernels and graph strategies on the weights of
+`examples/moe_granite` runs the same kernels and graph strategies on the weights of
 `ibm-granite/granite-3.1-1b-a400m-instruct` (`GraniteMoeForCausalLM`: stacked expert
 weights, `topk` on the raw router logits, softmax over the selected logits). The reference is
 a float32 PyTorch trace written by `scripts/moe_granite_reference_trace.py`: prompt and greedy
@@ -208,18 +214,15 @@ token ids, next-token logits, and for every forward call and layer the MoE block
 expert ids and routing weights.
 
 ```bash
-pip install torch transformers safetensors
-python scripts/moe_granite_reference_trace.py <model-dir> <trace-dir> 48 \
-    "What is the capital of France?" "And what river runs through it?"
-make benchmark-moe-granite MOE_BACKEND=onnx MOE_GRANITE_DIR=<model-dir> \
-    MOE_GRANITE_TRACE=<trace-dir>/granite_trace.safetensors
-make benchmark-moe-granite MOE_BACKEND=coreml MOE_GRANITE_DIR=<model-dir> \
-    MOE_GRANITE_TRACE=<trace-dir>/granite_trace.safetensors \
-    MOE_ARGS="--accelerated --generate graph-gather-matmul --json target/moe-granite-coreml.json"
+make moe-granite-data                                # checkpoint, trace and 8-bit copy in target/moe-granite
+make benchmark-moe-granite MOE_BACKEND=onnx
+make benchmark-moe-granite MOE_BACKEND=coreml \
+    MOE_ARGS="--device gpu --generate graph-gather-matmul --json target/moe-granite-coreml.json"
 ```
 
-`<model-dir>` holds `config.json`, `model.safetensors` and optionally `tokenizer.json` from
-the model repository. Two phases run:
+`MOE_GRANITE_DIR` and `MOE_GRANITE_TRACE` select other files. The checkpoint directory
+holds `config.json`, `model.safetensors` and optionally `tokenizer.json` from the model
+repository. Two phases run:
 
 - **replay** (`--replay`, `--replay-layers`): each layer's traced MoE input goes through each
   strategy, once for the prompt and once for a decode step. Expert sets must equal the trace
@@ -239,15 +242,23 @@ with its selection margin: below the near-tie margin it is reported, not failed.
 also gives the largest number of tokens one expert received in a block, the passes the static
 buckets of the split strategy needed, and the key and value bytes appended per decode step.
 Graph strategies are built per block and dropped, so `step_ms` excludes the build and the
-whole-run wall times include it.
+whole-run wall times include it. `--keep-graphs` keeps the decode graph of every layer, and
+`--prefill-chunk 1` runs the prompt through the same graphs; a backend with slow graph builds
+needs both.
 
 `--weights` selects how the weights are held:
 
 - `f32` (default) widens every tensor to float32, which the graph strategies need for their
   constants. The process then holds the whole model as float32.
-- `mapped` leaves the checkpoint as bfloat16 in a read-only file mapping and runs a routed
+- `mapped` leaves the checkpoint as stored in a read-only file mapping and runs a routed
   kernel directly on it (`--replay kernel --generate kernel` only). Nothing is converted or
   copied at load; the process allocates activations and the key/value cache.
+
+`--write-int8 DIR` stores the checkpoint with 8-bit weights, one float32 scale per output row;
+routers and norms keep their type. Rounded weights do not reproduce the float32 trace, so with
+such a checkpoint the kernel only reports its distance from the trace, graph strategies must
+match the kernel on the same weights, and `--expect REPORT` requires the token ids of an
+earlier run.
 
 Memory is sampled after the load and at the first and last token of every turn: resident
 bytes, private bytes (anonymous memory on Linux, the physical footprint on Apple platforms)

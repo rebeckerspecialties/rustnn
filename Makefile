@@ -269,13 +269,16 @@ test-coreml:
 benchmark-coreml-kv:
 	CARGO_PROFILE_RELEASE_LTO=false $(CARGO) run --release --features coreml-runtime,dynamic-inputs --example coreml_kv_benchmark -- $(if $(COREML_KV_CONFIG),"$(COREML_KV_CONFIG)",--self-contained)
 
-# Routed mixture-of-experts layer on topK. MOE_BACKEND: auto, burn-cpu, onnx, coreml, litert, trtx.
+# Routed mixture-of-experts layer on topK. MOE_BACKEND: auto, burn-cpu, onnx, coreml, migraphx,
+# litert, trtx.
 MOE_BACKEND ?= auto
 MOE_FEATURES_onnx := --features onnx-runtime
-MOE_FEATURES_coreml := --features coreml-runtime
+MOE_FEATURES_coreml := --features coreml-runtime,coreml-export
+MOE_FEATURES_migraphx := --features migraphx-runtime
 MOE_FEATURES_litert := --features litert-runtime
 MOE_FEATURES_trtx := --features trtx-runtime
-MOE_ENV_onnx := $(ORT_ENV_VARS)
+MOE_ENV_onnx = $(ORT_ENV_VARS)
+MOE_ENV_trtx = $(TRT_ENV_VARS)
 .PHONY: benchmark-moe
 benchmark-moe:
 	$(MOE_ENV_$(MOE_BACKEND)) CARGO_PROFILE_RELEASE_LTO=false $(CARGO) run --release $(MOE_FEATURES_$(MOE_BACKEND)) --example moe_routed_layer -- --backend $(MOE_BACKEND) $(MOE_ARGS)
@@ -285,11 +288,34 @@ test-moe-benchmark:
 	$(CARGO) test --example moe_routed_layer
 	$(CARGO) test --example moe_granite
 
+# Checkpoint, float32 reference trace and the 8-bit device directory of the MoE examples.
+# Needs python3 and downloads about 3 GB, PyTorch not included.
+MOE_DATA ?= target/moe-granite
+MOE_GRANITE_DIR ?= $(MOE_DATA)/checkpoint
+MOE_GRANITE_TRACE ?= $(MOE_DATA)/trace/granite_trace.safetensors
+MOE_DEVICE_DIR ?= $(MOE_DATA)/device
+MOE_PYTHON ?= $(MOE_DATA)/venv/bin/python
+MOE_GRANITE_RUN = CARGO_PROFILE_RELEASE_LTO=false $(CARGO) run --release --example moe_granite --
+.PHONY: moe-granite-data
+moe-granite-data:
+	@mkdir -p $(MOE_DATA)
+	@test -x $(MOE_PYTHON) || (python3 -m venv $(MOE_DATA)/venv && $(MOE_PYTHON) -m pip install -q torch transformers safetensors huggingface_hub)
+	@test -f $(MOE_GRANITE_DIR)/model.safetensors || $(MOE_PYTHON) -c "import huggingface_hub, sys; huggingface_hub.snapshot_download('ibm-granite/granite-3.1-1b-a400m-instruct', local_dir=sys.argv[1], allow_patterns=['*.json', '*.txt', '*.safetensors', '*.jinja'])" $(MOE_GRANITE_DIR)
+	@test -f $(MOE_GRANITE_TRACE) || (mkdir -p $(dir $(MOE_GRANITE_TRACE)) && $(MOE_PYTHON) scripts/moe_granite_reference_trace.py $(MOE_GRANITE_DIR) $(dir $(MOE_GRANITE_TRACE)) 48 "What is the capital of France?" "And what river runs through it?" "Name two famous museums there, in one sentence.")
+	$(MOE_GRANITE_RUN) --model-dir $(MOE_GRANITE_DIR) --write-int8 $(MOE_DEVICE_DIR)
+	cp $(MOE_GRANITE_TRACE) $(MOE_DEVICE_DIR)/granite_trace.safetensors
+	$(MOE_GRANITE_RUN) --model-dir $(MOE_DEVICE_DIR) --trace $(MOE_DEVICE_DIR)/granite_trace.safetensors --weights mapped --replay none --json $(MOE_DEVICE_DIR)/expected.json
+
 .PHONY: benchmark-moe-granite
 benchmark-moe-granite:
-	@test -n "$(MOE_GRANITE_DIR)" || (echo "set MOE_GRANITE_DIR to the checkpoint directory"; exit 1)
-	@test -n "$(MOE_GRANITE_TRACE)" || (echo "set MOE_GRANITE_TRACE to granite_trace.safetensors"; exit 1)
+	@test -f "$(MOE_GRANITE_DIR)/model.safetensors" || (echo "run make moe-granite-data, or set MOE_GRANITE_DIR to the checkpoint directory"; exit 1)
+	@test -f "$(MOE_GRANITE_TRACE)" || (echo "run make moe-granite-data, or set MOE_GRANITE_TRACE to granite_trace.safetensors"; exit 1)
 	$(MOE_ENV_$(MOE_BACKEND)) CARGO_PROFILE_RELEASE_LTO=false $(CARGO) run --release $(MOE_FEATURES_$(MOE_BACKEND)) --example moe_granite -- --backend $(MOE_BACKEND) --model-dir $(MOE_GRANITE_DIR) --trace $(MOE_GRANITE_TRACE) $(MOE_ARGS)
+
+# Both MoE examples as one static library for scripts/apple_device_app.py.
+.PHONY: moe-ios-library
+moe-ios-library:
+	IPHONEOS_DEPLOYMENT_TARGET=18.0 $(CARGO) build --release --target aarch64-apple-ios --no-default-features --features native-examples,coreml-runtime,coreml-export,dynamic-inputs --example moe_device
 
 .PHONY: test-coreml-kv-benchmark
 test-coreml-kv-benchmark:
@@ -581,7 +607,9 @@ help:
 	@echo ""
 	@echo "CoreML Conversion:"
 	@echo "  benchmark-moe      - Routed MoE layer strategies on topK (MOE_BACKEND=..., MOE_ARGS=...)"
+	@echo "  moe-granite-data   - Download the GraniteMoe checkpoint, write its trace and 8-bit form (MOE_DATA=...)"
 	@echo "  benchmark-moe-granite - GraniteMoe checkpoint through those strategies (MOE_GRANITE_DIR=..., MOE_GRANITE_TRACE=...)"
+	@echo "  moe-ios-library    - Both MoE examples as a static library for scripts/apple_device_app.py"
 	@echo "  benchmark-coreml-kv - Measure KV-cache reuse with COREML_KV_CONFIG=..."
 	@echo "  build-coreml       - Build all targets with CoreML and dynamic inputs (macOS)"
 	@echo "  test-coreml        - Run CoreML unit/integration tests (optional TEST_FILTER=triangular)"

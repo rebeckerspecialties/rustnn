@@ -355,7 +355,7 @@ mod tests {
                 .unwrap();
             *last = other as i32;
         }
-        f.layer.validate_selection(&f.x, &routing.ids).unwrap();
+        f.layer.validate_selection(&f.x, &routing.ids, 0.0).unwrap();
         routing.weights = f.layer.weights_for(&logits, &routing.ids);
         let reference = f.layer.reference(&f.x, &routing);
         assert_close(&decode_direct(&f.layer, &f.x, &routing).0, &reference);

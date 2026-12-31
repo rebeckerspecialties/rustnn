@@ -144,6 +144,7 @@ impl FixtureKind {
 /// A layer plus an input batch `[tokens, dim]`.
 #[derive(Clone, Debug)]
 pub struct Fixture {
+    pub kind: FixtureKind,
     pub layer: MoeLayer,
     pub x: Vec<f32>,
 }
@@ -224,6 +225,7 @@ impl Fixture {
             }
         }
         Ok(Self {
+            kind,
             layer: MoeLayer {
                 dim,
                 hidden,
@@ -391,8 +393,9 @@ impl MoeLayer {
 
     /// Checks that `ids` is a valid top-k selection of the router scores: no repeated expert
     /// per token and no unselected expert scoring above a selected one. Holds for every
-    /// implementation-defined tie order.
-    pub fn validate_selection(&self, x: &[f32], ids: &[i32]) -> Result<()> {
+    /// implementation-defined tie order. Scores less than `slack` apart count as equal, for
+    /// a router evaluated in a narrower type.
+    pub fn validate_selection(&self, x: &[f32], ids: &[i32], slack: f32) -> Result<()> {
         let logits = self.logits(x);
         for (t, (row, selected)) in logits
             .chunks(self.experts)
@@ -417,7 +420,7 @@ impl MoeLayer {
                 .fold(f32::INFINITY, f32::min);
             for (e, &score) in row.iter().enumerate() {
                 ensure!(
-                    chosen[e] || score <= weakest,
+                    chosen[e] || score <= weakest + slack,
                     "token {t}: unselected expert {e} ({score}) beats a selected one ({weakest})"
                 );
             }
@@ -465,7 +468,7 @@ mod tests {
         .unwrap();
         assert_eq!(f.layer.selection_margin(&f.x), Some(0.75));
         let routing = f.layer.route(&f.x);
-        f.layer.validate_selection(&f.x, &routing.ids).unwrap();
+        f.layer.validate_selection(&f.x, &routing.ids, 0.0).unwrap();
         // Different tokens route differently.
         assert!(routing.distinct_experts(SHAPE.experts) > SHAPE.k);
     }
@@ -476,7 +479,7 @@ mod tests {
         assert_eq!(f.layer.selection_margin(&f.x), Some(0.0));
         // Both tie orders are valid selections; anything else is not.
         let routing = f.layer.route(&f.x);
-        f.layer.validate_selection(&f.x, &routing.ids).unwrap();
+        f.layer.validate_selection(&f.x, &routing.ids, 0.0).unwrap();
         let logits = f.layer.logits(&f.x);
         let mut swapped = routing.ids.clone();
         let row = &logits[..SHAPE.experts];
@@ -484,12 +487,12 @@ mod tests {
             .find(|&e| e as i32 != swapped[1] && row[e] == row[swapped[1] as usize])
             .unwrap();
         swapped[1] = tied as i32;
-        f.layer.validate_selection(&f.x, &swapped).unwrap();
+        f.layer.validate_selection(&f.x, &swapped, 0.0).unwrap();
         let mut wrong = routing.ids.clone();
         wrong[0] = (0..SHAPE.experts as i32)
             .find(|e| row[*e as usize] < row[routing.ids[1] as usize])
             .unwrap();
-        assert!(f.layer.validate_selection(&f.x, &wrong).is_err());
+        assert!(f.layer.validate_selection(&f.x, &wrong, 0.0).is_err());
     }
 
     #[test]
