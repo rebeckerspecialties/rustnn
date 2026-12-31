@@ -1,6 +1,6 @@
 //! The routed expert layer as WebNN graphs, executed through `MLContext`.
 //!
-//! Three graph strategies over the same weights:
+//! Four graph strategies over the same weights:
 //!
 //! * [`DenseAll`]: one graph; every expert runs for every token and `gatherElements`
 //!   selects the k results. What a lowering that "evaluates every expert" costs.
@@ -8,6 +8,10 @@
 //!   `matmul` applies them. This is the portable indexed-matmul reference: correct on any
 //!   backend, but a backend that lowers `gather` as a copy materializes
 //!   `tokens * k` weight blocks.
+//! * [`BinnedMatmul`]: one graph; packs the token slots of each expert into fixed-width bins
+//!   and runs one batched `matmul` over them. It copies about one weight block per bin
+//!   instead of one per token and expert, needs no host read, and its shape holds every
+//!   routing, however skewed.
 //! * [`SplitGrouped`]: two graphs split at topK. The host reads the expert ids, packs token
 //!   slots per expert, and a second graph runs one batched multiply over fixed per-expert
 //!   buckets. This is the partitioned form: a synchronization point per layer although only
@@ -31,7 +35,9 @@ use rustnn::mlcontext::{
 };
 use rustnn::mlcontextoptions::{CoremlCompileRoute, RustNNOptions};
 use rustnn::operator_enums::MLOperandDataType;
-use rustnn::operator_options::{MLDimension, MLGatherOptions, MLReduceOptions, MLTransposeOptions};
+use rustnn::operator_options::{
+    MLCumulativeSumOptions, MLDimension, MLGatherOptions, MLReduceOptions, MLTransposeOptions,
+};
 
 use super::kernels::expert_order;
 use super::model::{MoeLayer, RouterNorm, Routing};
@@ -566,6 +572,192 @@ impl Strategy for GatherMatmul<'_> {
     }
 }
 
+/// Slots per bin for a mean load of `rows / experts` rows.
+///
+/// A bin copies one expert's weight block and multiplies `bin` rows by it, so narrow bins
+/// copy more blocks and wide bins compute more padding. The minimum of
+/// `(rows / bin + experts) * (bin + a)` is at `sqrt(a * mean load)`; `a = 16` weighs one
+/// copied weight like sixteen multiplies, rounded to a power of two.
+pub fn default_bin(tokens: usize, k: usize, experts: usize) -> usize {
+    let mean_load = (tokens * k) as f64 / experts.min(tokens * k) as f64;
+    let ideal = (16.0 * mean_load).sqrt().log2().round();
+    (1usize << ideal as u32).min(tokens.max(1))
+}
+
+/// Bins that hold any routing: an expert with `n` rows needs `ceil(n / bin)` of them, and
+/// `n` sums to `tokens * k` over at most `experts` experts with `n <= tokens`.
+pub fn bin_bound(tokens: usize, k: usize, experts: usize, bin: usize) -> usize {
+    let rows = tokens * k;
+    ((rows + experts.min(rows) * (bin - 1)) / bin).min(experts * tokens.div_ceil(bin))
+}
+
+/// The grouped indexed matmul composed from WebNN operators, without a host round trip.
+///
+/// Token slots are packed into bins of `bin` rows that belong to one expert, and one batched
+/// `matmul` multiplies every bin by its expert's gathered weights. The number of bins has a
+/// static bound for every routing, so skew cannot overflow it. The packing is integer
+/// arithmetic on the ids: exclusive `cumulativeSum`s give each token its position in its
+/// expert's run and each expert its first bin. It needs no sort, division or modulo.
+pub struct BinnedMatmul<'context> {
+    inner: SingleGraph<'context>,
+    expert_weight_bytes: usize,
+    experts: usize,
+    bin: usize,
+    bins: usize,
+}
+
+impl<'context> BinnedMatmul<'context> {
+    pub fn new(
+        context: &mut MLContext<'context>,
+        precision: Precision,
+        layer: &MoeLayer,
+        tokens: usize,
+        bin: usize,
+    ) -> Result<Self> {
+        ensure!(bin > 0, "a bin needs at least one slot");
+        let bins = bin_bound(tokens, layer.k, layer.experts, bin);
+        let inner = SingleGraph::build(
+            context,
+            precision,
+            layer,
+            tokens,
+            |builder, x, ids, weights| {
+                binned_body(
+                    builder,
+                    precision,
+                    layer,
+                    [tokens, bin, bins],
+                    x,
+                    ids,
+                    weights,
+                )
+            },
+        )
+        .context("building the binned-matmul graph")?;
+        Ok(Self {
+            inner,
+            expert_weight_bytes: layer.expert_weight_bytes(),
+            experts: layer.experts,
+            bin,
+            bins,
+        })
+    }
+}
+
+fn binned_body(
+    builder: &mut MLGraphBuilder,
+    precision: Precision,
+    layer: &MoeLayer,
+    [tokens, bin, bins]: [usize; 3],
+    x: MLOperand,
+    ids: MLOperand,
+    weights: MLOperand,
+) -> Result<MLOperand> {
+    let (k, dim, experts) = (layer.k, layer.dim, layer.experts);
+    let slots = bins * bin;
+    let int32 = MLOperandDataType::Int32;
+    let reduce = |axis, keep_dimensions| MLReduceOptions {
+        axes: Some(vec![axis]),
+        keep_dimensions,
+        ..Default::default()
+    };
+    let before = || MLCumulativeSumOptions {
+        exclusive: true,
+        ..Default::default()
+    };
+    let filled = |builder: &mut MLGraphBuilder, value: usize, count: usize| -> Result<_> {
+        let descriptor = MLOperandDescriptor::new(int32, vec![count as u64]);
+        let values = vec![value as i32; count];
+        Ok(builder.constant_from_vec(&descriptor, values)?)
+    };
+    let range = |builder: &mut MLGraphBuilder, shape: &[usize], step: usize| -> Result<_> {
+        let values: Vec<i32> = (0..shape.iter().product::<usize>())
+            .map(|i| (i * step) as i32)
+            .collect();
+        let shape = shape.iter().map(|&d| d as u64).collect();
+        let descriptor = MLOperandDescriptor::new(int32, shape);
+        Ok(builder.constant_from_vec(&descriptor, values)?)
+    };
+
+    // member[t, e] = 1 when token t selected expert e.
+    let columns = range(builder, &[experts], 1)?;
+    let selected = builder.reshape(ids, dims(&[tokens, k, 1]))?;
+    let hits = builder.equal(selected, columns)?;
+    let hits = builder.cast(hits, int32)?;
+    let member = builder.reduce_max_with_options(hits, reduce(1, false))?;
+    let load = builder.reduce_sum_with_options(member, reduce(0, true))?;
+    // used[e] = ceil(load / bin), counted as the thresholds 0, bin, 2 bin, ... below load.
+    let thresholds = range(builder, &[tokens.div_ceil(bin), 1], bin)?;
+    let used = builder.greater(load, thresholds)?;
+    let used = builder.cast(used, int32)?;
+    let used = builder.reduce_sum_with_options(used, reduce(0, true))?;
+    let first_bin = builder.cumulative_sum_with_options(used, 1, before())?;
+
+    // slot[t, e]: the runs are contiguous, so a token's slot is its expert's first slot plus
+    // the number of earlier tokens of that expert.
+    let earlier = builder.cumulative_sum_with_options(member, 0, before())?;
+    let width = filled(builder, bin, 1)?;
+    let first_slot = builder.mul(first_bin, width)?;
+    let slot = builder.add(first_slot, earlier)?;
+    let slot = builder.gather_elements_with_options(
+        slot,
+        ids,
+        MLGatherOptions {
+            axis: 1,
+            ..Default::default()
+        },
+    )?;
+
+    // The inverse table: which token fills each slot. Padding slots compute token 0, unread.
+    let token = range(builder, &[tokens, 1], 1)?;
+    let token = builder.expand(token, dims(&[tokens, k]))?;
+    let token = builder.reshape(token, dims(&[tokens * k]))?;
+    let target = builder.reshape(slot, dims(&[tokens * k, 1]))?;
+    let empty = filled(builder, 0, slots)?;
+    let token_of_slot = builder.scatter_nd(empty, target, token)?;
+    let rows = builder.gather(x, token_of_slot)?;
+    let rows = builder.reshape(rows, dims(&[bins, bin, dim]))?;
+
+    // A bin belongs to the first expert whose bins end after it; unused bins take the last.
+    let end_bin = builder.add(first_bin, used)?;
+    let number = range(builder, &[bins, 1], 1)?;
+    let past = builder.greater_or_equal(number, end_bin)?;
+    let past = builder.cast(past, int32)?;
+    let owner = builder.reduce_sum_with_options(past, reduce(1, false))?;
+    let last = filled(builder, experts - 1, 1)?;
+    let owner = builder.min(owner, last)?;
+
+    let constants = expert_constants(builder, precision, layer)?;
+    let gate = builder.gather(constants.gate, owner)?;
+    let up = builder.gather(constants.up, owner)?;
+    let down = builder.gather(constants.down, owner)?;
+    let out = expert_ffn(builder, rows, gate, up, down)?;
+    let out = builder.reshape(out, dims(&[slots, dim]))?;
+    let selected = builder.gather(out, slot)?;
+    weighted_sum(builder, selected, weights, tokens, k)
+}
+
+impl Strategy for BinnedMatmul<'_> {
+    fn name(&self) -> &'static str {
+        "graph-binned-matmul"
+    }
+    fn step(&mut self, context: &mut MLContext, x: &[f32], meter: &mut Meter) -> Result<Vec<f32>> {
+        self.inner.step(context, x, meter)
+    }
+    fn routing(&mut self, context: &mut MLContext) -> Result<Routing> {
+        self.inner.routing(context)
+    }
+    fn counters(&self) -> GraphCounters {
+        GraphCounters {
+            experts_evaluated: self.experts.min(self.bins),
+            expert_rows_computed: self.bins * self.bin,
+            expert_rows_needed: self.inner.tokens * self.inner.k,
+            weight_bytes_materialized_if_copied: self.bins * self.expert_weight_bytes,
+            passes: 1,
+        }
+    }
+}
+
 /// Router graph, host packing, grouped expert graph with fixed per-expert buckets.
 pub struct SplitGrouped<'context> {
     router_graph: MLGraph<'context>,
@@ -783,13 +975,16 @@ impl Strategy for SplitGrouped<'_> {
 }
 
 /// Names accepted by [`build`], in report order.
-pub const GRAPH_STRATEGIES: [&str; 3] = [
+pub const GRAPH_STRATEGIES: [&str; 4] = [
     "graph-dense-all",
     "graph-gather-matmul",
+    "graph-binned-matmul",
     "graph-split-grouped",
 ];
 
 /// Builds one graph strategy by name; `bucket` only matters to the split strategy.
+///
+/// `graph-binned-matmul:N` sets the bin width, which is [`default_bin`] otherwise.
 pub fn build<'context>(
     name: &str,
     context: &mut MLContext<'context>,
@@ -798,9 +993,17 @@ pub fn build<'context>(
     tokens: usize,
     bucket: usize,
 ) -> Result<Box<dyn Strategy + 'context>> {
+    let (name, width) = match name.split_once(':') {
+        Some((name @ "graph-binned-matmul", width)) => (name, Some(width.parse()?)),
+        _ => (name, None),
+    };
     Ok(match name {
         "graph-dense-all" => Box::new(DenseAll::new(context, precision, layer, tokens)?),
         "graph-gather-matmul" => Box::new(GatherMatmul::new(context, precision, layer, tokens)?),
+        "graph-binned-matmul" => {
+            let bin = width.unwrap_or_else(|| default_bin(tokens, layer.k, layer.experts));
+            Box::new(BinnedMatmul::new(context, precision, layer, tokens, bin)?)
+        }
         "graph-split-grouped" => Box::new(SplitGrouped::new(
             context, precision, layer, tokens, bucket,
         )?),
@@ -812,4 +1015,44 @@ pub fn build<'context>(
 pub fn balanced_bucket(tokens: usize, k: usize, experts: usize, slack: f64) -> usize {
     let balanced = (tokens * k) as f64 / experts as f64;
     ((balanced * slack).ceil() as usize).max(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The most bins any split of `tokens * k` rows over the experts can use.
+    fn most_bins(tokens: usize, k: usize, experts: usize, bin: usize) -> usize {
+        let rows = tokens * k;
+        let mut most = vec![None; rows + 1];
+        most[0] = Some(0);
+        for _ in 0..experts {
+            most = (0..=rows)
+                .map(|total| {
+                    (0..=tokens.min(total))
+                        .filter_map(|load| Some(most[total - load]? + load.div_ceil(bin)))
+                        .max()
+                })
+                .collect();
+        }
+        most[rows].expect("k is at most the number of experts")
+    }
+
+    #[test]
+    fn the_bin_bound_holds_every_routing() {
+        for (tokens, k, experts) in [(1, 8, 64), (5, 2, 3), (12, 2, 6), (9, 3, 4), (16, 4, 16)] {
+            for bin in 1..=tokens {
+                let (most, bound) = (
+                    most_bins(tokens, k, experts, bin),
+                    bin_bound(tokens, k, experts, bin),
+                );
+                assert!(
+                    most <= bound,
+                    "{tokens} {k} {experts} {bin}: {most} > {bound}"
+                );
+            }
+        }
+        // One token: a bin per selected expert, which is the gather-matmul graph.
+        assert_eq!((default_bin(1, 8, 64), bin_bound(1, 8, 64, 1)), (1, 8));
+    }
 }

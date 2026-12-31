@@ -167,6 +167,7 @@ scalar reference. `topK` is the draft operation of
 | `kernel-prefill-grouped` | Host stand-in for a device kernel that counts assignments per expert, prefix-sums the counts, packs token rows, runs one grouped multiply per expert and combines by token and routing weight. Scratch is bounded (`--scratch-rows`); what does not fit is processed in further passes, never dropped or rerouted |
 | `graph-dense-all` | One WebNN graph that evaluates every expert for every token and selects with `gatherElements` |
 | `graph-gather-matmul` | One WebNN graph that selects the weight blocks with `gather` and applies them with `matmul`: the portable indexed matmul |
+| `graph-binned-matmul` | One WebNN graph that packs the tokens of each expert into bins of fixed width with integer operators and multiplies every bin by its expert's weights: the grouped indexed matmul without a host read. The number of bins has a static bound that holds for every routing, so skew cannot overflow it. The Granite example's `--replay` also takes `graph-binned-matmul:N` for a bin width of N tokens |
 | `graph-split-grouped` | Two WebNN graphs split at `topK`: the host reads the ids, packs fixed per-expert buckets (`--bucket-slack`) and a second graph multiplies them; overflowing buckets take extra dispatches |
 
 The scenarios are single-token decode, prefill, prefill where every token selects the same

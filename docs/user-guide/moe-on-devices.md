@@ -105,7 +105,7 @@ on_device iphone-replay.json granite --model-dir model --trace model/granite_tra
 ```
 
 Start with A and B. B is the memory result to look at: the weights are clean pages of the app
-bundle, which do not count toward the footprint iOS limits, so `private` should stay near the
+bundle, which do not count toward the footprint iOS limits, so `private_bytes` should stay near the
 size of the activations and the key/value cache. What to watch is the time per token when the
 system drops weight pages under pressure. C holds the layers it replays as float32 and as graph
 constants; raise `--replay-layers` step by step on a phone with 4 GB. The whole model as
@@ -147,7 +147,8 @@ Every report has `ok` and, on failure, `error`. A device report without them did
 | Did the application avoid a readback? | `meter.sync_points`, `routing_read_bytes`, `routing_write_bytes` |
 | Did the runtime share the allocation? | `backend_statistics_per_step` (CoreML only) |
 | Did it get faster? | `timing.p50_us` of a strategy against `graph-dense-all` at the same size, on the same device and precision |
-| Does it fit? | `private` and `peak` at the first and last token of each turn |
+| Does it fit? | `private_bytes` and `peak_bytes` in `memory_first_token` and `memory_last_token` of each turn |
+| Does prefill need a grouped matmul operator? | `timing.p50_us` of `graph-binned-matmul` against `graph-gather-matmul` and `graph-dense-all`, also with `--experts 256 --k 8 --tokens 512 --dim 256 --hidden 128`, where running every expert is 32 times the needed work |
 
 The three middle questions have separate answers. A graph that keeps routing on the device has
 no synchronization point even when its `gather` copies every selected weight block, and only

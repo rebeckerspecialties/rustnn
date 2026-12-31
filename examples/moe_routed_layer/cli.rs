@@ -704,7 +704,7 @@ mod tests {
         ] {
             let report = run(&small_args(norm)).unwrap();
             for scenario in report["scenarios"].as_array().unwrap() {
-                assert_eq!(scenario["strategies"].as_array().unwrap().len(), 5);
+                assert_eq!(scenario["strategies"].as_array().unwrap().len(), 6);
                 for s in scenario["strategies"].as_array().unwrap() {
                     assert_eq!(
                         s["correct"],
@@ -727,7 +727,11 @@ mod tests {
     #[cfg(feature = "burn-cpu-runtime")]
     fn meters_separate_resident_routing_from_the_split_at_top_k() {
         let report = run(&small_args("softmax-over-topk")).unwrap();
-        for name in ["graph-dense-all", "graph-gather-matmul"] {
+        for name in [
+            "graph-dense-all",
+            "graph-gather-matmul",
+            "graph-binned-matmul",
+        ] {
             let s = strategy(&report, "prefill", name);
             assert_eq!(s["meter"]["sync_points"], 0, "{name}");
             assert_eq!(s["meter"]["routing_read_bytes"], 0, "{name}");
@@ -767,6 +771,11 @@ mod tests {
         assert_eq!(grouped["experts_executed"], 2);
         assert_eq!(grouped["counters"]["passes"], 1);
         assert_eq!(grouped["correct"], json!(true));
+        // The bins hold the same skew in one pass, without a host read.
+        let binned = strategy(&report, "prefill-skew", "graph-binned-matmul");
+        assert_eq!(binned["counters"]["passes"], 1);
+        assert_eq!(binned["meter"]["sync_points"], 0);
+        assert_eq!(binned["correct"], json!(true));
         let decode = strategy(&report, "decode", "kernel-decode-direct");
         assert_eq!(decode["experts_executed"], 2);
         assert_eq!(decode["counters"]["rows_packed"], 0);

@@ -85,10 +85,11 @@ struct Args {
     #[command(flatten)]
     target: Target,
     /// Comma separated strategies to replay: kernel, graph-dense-all, graph-gather-matmul,
-    /// graph-split-grouped. `none` skips the replay.
+    /// graph-binned-matmul (`:N` sets the bin width), graph-split-grouped. `none` skips the
+    /// replay.
     #[arg(
         long,
-        default_value = "kernel,graph-dense-all,graph-gather-matmul,graph-split-grouped"
+        default_value = "kernel,graph-dense-all,graph-gather-matmul,graph-binned-matmul,graph-split-grouped"
     )]
     replay: String,
     /// Layers to replay (first N); 0 replays all.
