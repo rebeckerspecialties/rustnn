@@ -121,6 +121,18 @@ impl MLContextOptions {
     }
 }
 
+/// How a [`scan`](crate::scan) reaches the backend.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScanForm {
+    /// What the backend runs best: its loop, or one copy of the body per step.
+    #[default]
+    Auto,
+    /// The loop of the backend. A backend without one, and a scan it cannot loop, unroll.
+    Loop,
+    /// One copy of the body per step, as plain operations.
+    Unrolled,
+}
+
 /// Backend-specific tuning options (rustnn extension, subject to change).
 ///
 /// The structs are `#[non_exhaustive]`: start from [`RustNNOptions::default`] and set fields.
@@ -135,9 +147,8 @@ pub struct RustNNOptions {
     pub ort: OrtOptions,
     /// TensorRT-RTX backend options.
     pub trtx: TrtxOptions,
-    /// Unroll every [`scan`](crate::scan) into plain operations also on the backends that have
-    /// a loop (default `false`), to compare the two.
-    pub unroll_scan: bool,
+    /// Whether a [`scan`](crate::scan) runs as a loop or unrolled.
+    pub scan_form: ScanForm,
 }
 
 /// Tuning of the TensorRT-RTX backend; see `docs/integration/tensorrt.md`.

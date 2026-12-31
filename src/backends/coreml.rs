@@ -110,6 +110,34 @@ impl fmt::Debug for CoremlGraph {
     }
 }
 
+/// Whether the scans of `graph` should be unrolled for this compute-unit request.
+///
+/// Core ML plans a program that contains a `while_loop` for the CPU, all of it, also under a GPU
+/// or Neural Engine request (macOS 27.3.1). Unrolled, the same program runs on
+/// the requested unit, up to a size:
+///
+/// - Neural Engine: 1024 tokens of four gated linear attention layers took 26 ms in unrolled
+///   chunks of 32 steps against 180 ms or more for the loop. The build time grows faster than
+///   the chunk: 1 s for 32 steps per layer, 2.4 s for 64, 29 s for 128.
+/// - GPU: a prediction deadlocks in Metal from about 45 unrolled steps per graph, because
+///   MPSGraph asks its command queue for more command buffers than it allows in flight. The
+///   limit keeps a margin.
+/// - CPU: a few steps are faster without a loop around them.
+fn unrolled_scans_are_faster(device: DeviceType, graph: &GraphInfo) -> bool {
+    let steps = graph.operations.iter().filter_map(|operation| {
+        let Operation::Scan { sequences, .. } = operation else {
+            return None;
+        };
+        let sequence = graph.operand(*sequences.first()?)?;
+        sequence.descriptor.static_or_max_shape().first().copied()
+    });
+    match device {
+        DeviceType::Npu => steps.max().is_none_or(|steps| steps <= 64),
+        DeviceType::Gpu => steps.sum::<u32>() <= 32,
+        DeviceType::Cpu => steps.max().is_none_or(|steps| steps <= 16),
+    }
+}
+
 pub(crate) struct CoremlBuilder {
     device_type: DeviceType,
     options: CoremlOptions,
@@ -125,9 +153,13 @@ impl fmt::Debug for CoremlBuilder {
 }
 
 impl<'context, 'builder> MLBackendBuilder<'context, 'builder> for CoremlBuilder {
-    // The converter unrolls the scans that cannot be a Core ML loop.
+    // The converter itself unrolls the scans that cannot be a Core ML loop.
     fn has_native_scan(&self, _graph: &GraphInfo) -> bool {
         true
+    }
+
+    fn prefers_unrolled_scan(&self, graph: &GraphInfo) -> bool {
+        unrolled_scans_are_faster(self.device_type, graph)
     }
 
     fn build(&mut self, graph_info: GraphInfo) -> crate::error::Result<MLGraph<'context>> {
@@ -739,6 +771,45 @@ mod test {
             Ok(ctx) => Some(ctx),
             Err(crate::error::Error::NoBackendAvailableForBackendHint { .. }) => None,
             Err(e) => panic!("unexpected context creation error: {e:?}"),
+        }
+    }
+
+    #[test]
+    fn scans_are_unrolled_where_a_loop_would_leave_the_device() {
+        use crate::backend_selection::DeviceType;
+        let graph = |scans: usize, steps: u64| {
+            let mut builder = MLGraphBuilder::new_uncompiled();
+            let descriptor = |shape: &[u64]| {
+                MLOperandDescriptor::new(MLOperandDataType::Float32, shape.to_vec())
+            };
+            let mut state = builder.input("s", &descriptor(&[2])).unwrap();
+            let x = builder.input("x", &descriptor(&[steps, 2])).unwrap();
+            for _ in 0..scans {
+                let scanned = builder.scan(&[state], &[x], &[], |body, at| {
+                    Ok(crate::mlgraphbuilder::MLScanOutputs {
+                        states: vec![body.add(at.states[0], at.slices[0])?],
+                        outputs: vec![],
+                    })
+                });
+                state = scanned.unwrap().states[0];
+            }
+            let outputs = MLNamedOperands::from([("y", state)]);
+            builder.finish_graph_info(&outputs).unwrap()
+        };
+        for (device, scans, steps, unrolled) in [
+            (DeviceType::Npu, 4, 64, true),
+            (DeviceType::Npu, 1, 65, false),
+            (DeviceType::Gpu, 4, 8, true),
+            // The GPU limit counts every scan of the graph.
+            (DeviceType::Gpu, 4, 16, false),
+            (DeviceType::Cpu, 4, 16, true),
+            (DeviceType::Cpu, 1, 17, false),
+        ] {
+            assert_eq!(
+                super::unrolled_scans_are_faster(device, &graph(scans, steps)),
+                unrolled,
+                "{scans} scans of {steps} steps on {device:?}"
+            );
         }
     }
 

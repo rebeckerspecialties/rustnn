@@ -1,5 +1,5 @@
 //! Times a stack of gated linear attention layers whose recurrence is one `scan` per layer,
-//! with the loop of the backend or unrolled.
+//! as the backend prefers, with its loop (`--loop`) or unrolled (`--unroll`).
 //!
 //! Every layer projects its input to queries, keys and values and updates a matrix state per
 //! head and token with the gated delta rule: `S = g S + b k^T (v - k S)`, `y = q S`.
@@ -27,7 +27,7 @@ use rustnn::mlcontext::{
     MLContext, MLContextOptions, MLGraphBuilder, MLNamedOperands, MLNamedTensors, MLOperand,
     MLOperandDescriptor, MLPowerPreference, MLTensor, MLTensorDescriptor,
 };
-use rustnn::mlcontextoptions::RustNNOptions;
+use rustnn::mlcontextoptions::{RustNNOptions, ScanForm};
 use rustnn::mlgraphbuilder::{MLScanOutputs, MLScanStep};
 use rustnn::operator_enums::MLOperandDataType::{self, Float16, Float32};
 use rustnn::operator_options::{MLDimension, MLTransposeOptions};
@@ -39,7 +39,7 @@ struct Arguments {
     backend: Backend,
     device: Device,
     float: MLOperandDataType,
-    unroll: bool,
+    form: ScanForm,
     check: bool,
     steps: u64,
     chunk: Option<u64>,
@@ -76,7 +76,7 @@ fn arguments() -> Result<Arguments> {
         backend: Backend::Onnx,
         device: Device::Cpu,
         float: Float32,
-        unroll: false,
+        form: ScanForm::Auto,
         check: false,
         steps: 256,
         chunk: None,
@@ -110,7 +110,8 @@ fn arguments() -> Result<Arguments> {
                 }
             }
             "--float16" => parsed.float = Float16,
-            "--unroll" => parsed.unroll = true,
+            "--loop" => parsed.form = ScanForm::Loop,
+            "--unroll" => parsed.form = ScanForm::Unrolled,
             "--check" => parsed.check = true,
             "--steps" => parsed.steps = value()?.parse()?,
             "--chunk" => parsed.chunk = Some(value()?.parse()?),
@@ -242,7 +243,7 @@ fn author(a: &Arguments, mut builder: MLGraphBuilder) -> Result<(rustnn::GraphIn
 /// Writes the converted model, and its weights next to it.
 fn save(a: &Arguments, format: &str, path: &str) -> Result<()> {
     let (mut graph, _) = author(a, MLGraphBuilder::new_uncompiled())?;
-    if a.unroll {
+    if a.form == ScanForm::Unrolled {
         graph = rustnn::scan::unroll(&graph)?;
     }
     let start = Instant::now();
@@ -289,7 +290,7 @@ fn read(context: &mut MLContext, tensor: &MLTensor, half: bool, values: &mut [f3
 
 fn context(a: &Arguments) -> Result<(MLContext<'static>, String)> {
     let mut tuning = RustNNOptions::default();
-    tuning.unroll_scan = a.unroll;
+    tuning.scan_form = a.form;
     let (accelerated, power) = match a.device {
         Device::Cpu => (false, MLPowerPreference::Default),
         Device::Gpu => (true, MLPowerPreference::HighPerformance),
@@ -362,7 +363,7 @@ fn run(a: &Arguments) -> Result<(Vec<f32>, serde_json::Value)> {
         "backend": format!("{:?}", a.backend),
         "device": device,
         "float": format!("{:?}", a.float),
-        "form": if a.unroll { "unrolled" } else { "loop" },
+        "form": format!("{:?}", a.form),
         "steps": a.steps,
         "chunk": a.chunk(),
         "layers": a.layers,
@@ -435,7 +436,7 @@ fn measure(a: &Arguments) -> Result<serde_json::Value> {
         return Ok(serde_json::json!({ "run": report }));
     }
     let baseline = Arguments {
-        unroll: true,
+        form: ScanForm::Unrolled,
         chunk: Some(1),
         ..a.clone()
     };

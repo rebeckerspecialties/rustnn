@@ -7,13 +7,17 @@ use rustnn::mlcontext::{
     MLContext, MLContextOptions, MLGraphBuilder, MLNamedOperands, MLOperandDescriptor,
     MLPowerPreference,
 };
+use rustnn::mlcontextoptions::{RustNNOptions, ScanForm};
 use rustnn::mlgraphbuilder::MLScanOutputs;
 use rustnn::operator_enums::MLOperandDataType;
 
 #[test]
 fn the_plan_reaches_into_a_loop() {
+    let mut tuning = RustNNOptions::default();
+    tuning.scan_form = ScanForm::Loop;
     let options = MLContextOptions::new(MLPowerPreference::Default, false)
-        .with_rustnn_backend_hint(Backend::Coreml);
+        .with_rustnn_backend_hint(Backend::Coreml)
+        .with_rustnn_options(tuning);
     let mut context = MLContext::create(&options).unwrap();
     let mut builder = MLGraphBuilder::new(&mut context).unwrap();
     let mut input = |name: &str, shape: &[u64]| {

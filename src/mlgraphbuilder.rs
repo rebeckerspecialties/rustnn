@@ -31,6 +31,7 @@ use crate::error::{
 use crate::graph::{Dimension, get_static_or_max_size, to_dimension_vector};
 use crate::graph_recorder::GraphRecorder;
 use crate::mlcontext::{MLGraph, MLNamedOperands, MLOperand, MLOperandDescriptor, MLTensor};
+use crate::mlcontextoptions::ScanForm;
 use crate::operator_enums::MLOperandDataType;
 use crate::operator_options::{
     MLArgMinMaxOptions, MLBatchNormalizationOptions, MLClampOptions, MLConv2dOptions,
@@ -75,7 +76,7 @@ pub struct MLGraphBuilder<'context, 'builder> {
     recorder: Option<GraphRecorder>,
 
     /// Unroll every `scan` even if the backend has a loop.
-    unroll_scan: bool,
+    scan_form: ScanForm,
 }
 
 /// The inputs of one [`scan`](MLGraphBuilder::scan) step, as operands of the body.
@@ -2153,7 +2154,7 @@ impl<'context, 'builder> MLGraphBuilder<'context, 'builder> {
         MLGraphBuilder {
             backend: Box::new(UncompiledBackendBuilder),
             recorder: Some(GraphRecorder::new()),
-            unroll_scan: false,
+            scan_form: ScanForm::Auto,
         }
     }
 
@@ -2171,7 +2172,7 @@ impl<'context, 'builder> MLGraphBuilder<'context, 'builder> {
                     .with_bypass_allowed_data_types_checks(options.bypass_allowed_data_types_checks)
                     .with_allow_int4_uint4(options.allow_int4_uint4),
             ),
-            unroll_scan: options.rustnn_options.unroll_scan,
+            scan_form: options.rustnn_options.scan_form,
         }
     }
 
@@ -2189,7 +2190,7 @@ impl<'context, 'builder> MLGraphBuilder<'context, 'builder> {
                     .with_bypass_allowed_data_types_checks(context.bypass_allowed_data_types_checks)
                     .with_allow_int4_uint4(context.allow_int4_uint4),
             ),
-            unroll_scan: context.unroll_scan,
+            scan_form: context.scan_form,
         })
     }
 
@@ -2200,7 +2201,13 @@ impl<'context, 'builder> MLGraphBuilder<'context, 'builder> {
         &mut self,
         graph: GraphInfo,
     ) -> crate::error::Result<MLGraph<'context>> {
-        let native = !self.unroll_scan && self.backend.has_native_scan(&graph);
+        let native = match self.scan_form {
+            ScanForm::Unrolled => false,
+            ScanForm::Loop => self.backend.has_native_scan(&graph),
+            ScanForm::Auto => {
+                self.backend.has_native_scan(&graph) && !self.backend.prefers_unrolled_scan(&graph)
+            }
+        };
         let graph = if graph.has_scan() && !native {
             crate::scan::unroll(&graph)?
         } else {
@@ -2841,7 +2848,7 @@ impl<'context, 'builder> MLGraphBuilder<'context, 'builder> {
         let mut step_builder = MLGraphBuilder {
             backend: Box::new(UncompiledBackendBuilder),
             recorder: Some(step_recorder),
-            unroll_scan: false,
+            scan_form: ScanForm::Auto,
         };
         let result = body(&mut step_builder, step)?;
         if result.states.len() != states.len() {

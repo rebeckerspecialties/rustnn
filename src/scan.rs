@@ -30,9 +30,7 @@ use std::hash::{Hash, Hasher};
 use serde::{Deserialize, Serialize};
 
 use crate::error::GraphError;
-use crate::graph::{
-    ConstantData, DataType, Dimension, GraphInfo, Operand, OperandDescriptor, OperandKind,
-};
+use crate::graph::{DataType, Dimension, GraphInfo, Operand, OperandDescriptor, OperandKind};
 use crate::operator_options::MLDimension;
 use crate::operators::Operation;
 
@@ -220,6 +218,7 @@ pub fn unroll(graph: &GraphInfo) -> Result<GraphInfo, GraphError> {
                 [&states, &sequences, &captures],
                 &body,
                 &outputs,
+                true,
             )?,
             operation => unrolled.operations.push(operation),
         }
@@ -308,6 +307,7 @@ fn unroll_one(
     [states, sequences, captures]: [&[u32]; 3],
     body: &ScanBody,
     outputs: &[u32],
+    nested: bool,
 ) -> Result<(), GraphError> {
     let (steps, inferred) = infer_in(graph, [states, sequences, captures], body)?;
     if inferred.len() != outputs.len() {
@@ -317,7 +317,11 @@ fn unroll_one(
             inferred.len()
         )));
     }
-    let step_graph = unroll(&body.graph)?;
+    let step_graph = if nested {
+        unroll(&body.graph)?
+    } else {
+        body.graph.clone()
+    };
     let inputs = &step_graph.input_operands;
     let (final_states, stacked) = outputs.split_at(states.len());
     let (next_states, step_outputs) = body.outputs.split_at(states.len());
@@ -394,117 +398,74 @@ fn unroll_one(
     Ok(())
 }
 
-/// One step of a `scan` in the form that a counted loop runs, for a device whose loop only
-/// carries variables. The loop variables come first, both in the inputs and in `outputs`: the
-/// int32 step number of shape `[1]`, the states, and the stacked outputs, of which every step
-/// writes one row. The other inputs are the whole sequences and the captures.
+/// `rows` consecutive steps of a `scan` as one graph without a loop, for a converter whose loop
+/// does that many steps per iteration. Its inputs are the states, `rows` rows of every sequence
+/// and the captures; its outputs are the next states and `rows` rows of every step output. A scan
+/// inside the body stays one.
 #[cfg_attr(not(feature = "coreml-converter"), allow(dead_code))]
-pub(crate) fn counted_body(
+pub(crate) struct Block {
+    pub(crate) graph: GraphInfo,
+    /// Next states, then step outputs.
+    pub(crate) outputs: Vec<u32>,
+    /// Descriptors of the final states and the stacked outputs of the whole scan.
+    pub(crate) results: Vec<OperandDescriptor>,
+}
+
+#[cfg_attr(not(feature = "coreml-converter"), allow(dead_code))]
+pub(crate) fn block(
     outer: &GraphInfo,
-    [states, sequences, captures]: [&[u32]; 3],
+    operands: [&[u32]; 3],
     body: &ScanBody,
-) -> Result<(u32, ScanBody), GraphError> {
-    let (steps, results) = infer_in(outer, [states, sequences, captures], body)?;
-    let stacked = &results[states.len()..];
-    let int32 = |shape: &[u32]| OperandDescriptor {
-        data_type: DataType::Int32,
-        shape: crate::graph::to_dimension_vector(shape),
-        pending_permutation: Vec::new(),
-    };
+    rows: u32,
+) -> Result<Block, GraphError> {
+    let (_, results) = infer_in(outer, operands, body)?;
     let mut graph = GraphInfo::default();
-    let mut inputs = |name: &str, descriptors: Vec<&OperandDescriptor>| -> Vec<u32> {
-        let input = |(i, descriptor): (usize, &OperandDescriptor)| {
-            graph.operands.push(Operand {
-                kind: OperandKind::Input,
-                descriptor: descriptor.clone(),
-                name: Some(format!("{name}_{i}")),
-            });
-            let id = graph.operands.len() as u32 - 1;
-            graph.input_operands.push(id);
-            id
-        };
-        descriptors.into_iter().enumerate().map(input).collect()
-    };
-    let of = |ids: &[u32]| -> Vec<&OperandDescriptor> {
-        let descriptor = |&id: &u32| &outer.operands[id as usize].descriptor;
-        ids.iter().map(descriptor).collect()
-    };
-    let step = inputs("step", vec![&int32(&[1])])[0];
-    let current = inputs("current", of(states));
-    let stacks = inputs("stack", stacked.iter().collect());
-    let whole = inputs("sequence", of(sequences));
-    let shared = inputs("capture", of(captures));
-
-    let looped = states.len() + sequences.len();
-    let (looped, captured) = body.graph.input_operands.split_at(looped);
-    let (state_inputs, slices) = looped.split_at(states.len());
-    let mut ids: HashMap<u32, u32> = HashMap::new();
-    ids.extend(state_inputs.iter().copied().zip(current));
-    ids.extend(captured.iter().copied().zip(shared));
-    copy_constants(&mut graph, &body.graph, &mut ids);
-    for (&input, sequence) in slices.iter().zip(whole) {
-        let slice = body.graph.operands[input as usize].descriptor.clone();
-        let mut row = slice.clone();
-        row.shape.insert(0, Dimension::Static(1));
-        let row = intermediate(&mut graph, row);
-        graph.operations.push(Operation::Gather {
-            input: sequence,
-            indices: step,
-            batch_dimensions: None,
-            options: Some(Default::default()),
-            outputs: vec![row],
+    let mut push = |kind: OperandKind, name: String, descriptor: OperandDescriptor| {
+        graph.operands.push(Operand {
+            kind,
+            descriptor,
+            name: Some(name),
         });
-        let slice = intermediate(&mut graph, slice);
-        reshape(&mut graph, row, slice);
-        ids.insert(input, slice);
-    }
-    copy_operations(&mut graph, &body.graph, &mut ids)?;
-
-    let one = graph.operands.len() as u32;
-    graph.operands.push(Operand {
-        kind: OperandKind::Constant,
-        descriptor: int32(&[1]),
-        name: None,
-    });
-    let data = ConstantData {
-        data: 1i32.to_le_bytes().to_vec(),
-        label: None,
+        graph.operands.len() as u32 - 1
     };
-    graph.constant_operand_ids_to_handles.insert(one, data);
-    let next = intermediate(&mut graph, int32(&[1]));
-    graph.operations.push(Operation::Add {
-        a: step,
-        b: one,
-        options: Some(Default::default()),
-        outputs: vec![next],
-    });
-
-    let (next_states, step_outputs) = body.outputs.split_at(states.len());
-    let mut outputs = vec![next];
-    outputs.extend(next_states.iter().map(|id| ids[id]));
-    for ((stack, output), descriptor) in stacks.into_iter().zip(step_outputs).zip(stacked) {
-        let index = intermediate(&mut graph, int32(&[1, 1]));
-        reshape(&mut graph, step, index);
-        let mut row = descriptor.clone();
-        row.shape[0] = Dimension::Static(1);
-        let row = intermediate(&mut graph, row);
-        reshape(&mut graph, ids[output], row);
-        let written = intermediate(&mut graph, descriptor.clone());
-        graph.operations.push(Operation::ScatterND {
-            input: stack,
-            indices: index,
-            updates: row,
-            options: Some(Default::default()),
-            outputs: vec![written],
-        });
-        outputs.push(written);
+    let with_rows = |mut descriptor: OperandDescriptor| {
+        descriptor.shape[0] = Dimension::Static(rows);
+        descriptor
+    };
+    let [states, sequences, captures] = operands;
+    let mut inputs = [const { Vec::new() }; 3];
+    for (role, ids) in [states, sequences, captures].into_iter().enumerate() {
+        for &id in ids {
+            let mut descriptor = outer.operands[id as usize].descriptor.clone();
+            if role == 1 {
+                descriptor = with_rows(descriptor);
+            }
+            let name = format!("in_{role}_{}", inputs[role].len());
+            inputs[role].push(push(OperandKind::Input, name, descriptor));
+        }
     }
-    for (position, &id) in outputs.iter().enumerate() {
-        let operand = &mut graph.operands[id as usize];
-        operand.kind = OperandKind::Output;
-        operand.name = Some(format!("next_{position}"));
+    let mut outputs = Vec::new();
+    for (position, descriptor) in results.iter().enumerate() {
+        let mut descriptor = descriptor.clone();
+        if position >= states.len() {
+            descriptor = with_rows(descriptor);
+        }
+        let name = format!("out_{position}");
+        outputs.push(push(OperandKind::Output, name, descriptor));
     }
+    graph.input_operands = inputs.concat();
     graph.output_operands = outputs.clone();
-    graph.output_operands.sort_unstable();
-    Ok((steps, ScanBody { graph, outputs }))
+    let [states, sequences, captures] = &inputs;
+    unroll_one(
+        &mut graph,
+        [states, sequences, captures],
+        body,
+        &outputs,
+        false,
+    )?;
+    Ok(Block {
+        graph,
+        outputs,
+        results,
+    })
 }

@@ -52,12 +52,13 @@ rules and two rewrites:
 - `unroll` replaces a scan by one copy of its body per step. `MLGraphBuilder` applies it when
   `MLBackendBuilder::has_native_scan` is false, which is the default, so a converter without a
   loop never sees the operation. `.webnn` export applies it too.
-- `counted_body` turns the body into the form that a counted loop runs: the step number and the
-  stacked outputs become loop variables, `gather` reads the slices and `scatterND` writes the
-  rows. A converter lowers that graph like any other and adds only the loop around it.
+- `block` turns several consecutive steps into one graph whose inputs are the states, that many
+  rows of every sequence and the captures. A converter lowers that graph like any other and adds
+  the loop around it, the reads of the rows and the writes of the stacked outputs.
 
-A new native lowering overrides `has_native_scan`. `tests/test_scan.rs` compares both forms with
-a scalar reference on every runtime of the build.
+A new native lowering overrides `has_native_scan`, and `prefers_unrolled_scan` where plain
+operations are faster; `RustNNOptions::scan_form` overrides the choice. `tests/test_scan.rs`
+compares every form with a scalar reference on every runtime of the build.
 
 ## Structure of a converter
 
@@ -309,12 +310,22 @@ Rules that hold for every converter:
 - `topK` (draft, webnn#987) emits one MIL `topk` with `sort`, `return_indices` and
   `output_indices_dtype = "int32"`: values and indices map to the two WebNN outputs without a
   cast or a sort decomposition. It is not a movement operation in the float16 passes.
-- `scan` emits one MIL `while_loop` around the converted `counted_body`
-  (`coreml_mlprogram/scan.rs`); captures and whole sequences are read from the enclosing block.
-  The converter unrolls a scan instead when a body input or output is not float32, float16 or
-  int32, when a state, slice or step output is a scalar (shape `[1]` keeps the loop), and for
-  float16 under `CoremlFloat16Precision::Exact`. A body that itself needs several
-  programs is an error; `RustNNOptions::unroll_scan` avoids it.
+- `scan` emits one MIL `while_loop` (`coreml_mlprogram/scan.rs`); captures and whole sequences
+  are read from the enclosing block. Core ML copies the loop variables and every outer tensor the
+  body reads in each iteration, with `scatter_nd`, `slice_update` and MIL lists alike, so one
+  step per iteration costs time in proportion to the number of steps. An iteration therefore does
+  about the square root of the steps, unrolled (`steps_per_iteration`). Rows are read with
+  `gather` without index clamping; `slice_by_size` and `slice_by_index` were slower because of
+  the `begin` vector they need.
+- Core ML plans a program with a `while_loop` for the CPU as a whole, under GPU and Neural Engine
+  requests too (macOS 27.3.1, `rustnn_coreml_compute_plan`). `CoremlBuilder` therefore prefers
+  unrolled scans for the Neural Engine up to 64 steps, for the GPU up to 32 steps in the graph,
+  and for the CPU up to 16 steps. The GPU limit also avoids a deadlock: from about 45 unrolled
+  steps MPSGraph waits forever for a command buffer inside the prediction.
+- A scan is always unrolled when a body input or output is not float32, float16 or int32, when a
+  state, slice or step output is a scalar (shape `[1]` keeps the loop), and for float16 under
+  `CoremlFloat16Precision::Exact`. A body that itself needs several programs is an error;
+  `ScanForm::Unrolled` avoids it.
 
 ### LiteRT
 

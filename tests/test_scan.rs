@@ -16,7 +16,7 @@ use rustnn::mlcontext::{
     MLContext, MLContextOptions, MLGraphBuilder, MLNamedOperands, MLNamedTensors, MLOperand,
     MLOperandDescriptor, MLPowerPreference, MLTensorDescriptor,
 };
-use rustnn::mlcontextoptions::RustNNOptions;
+use rustnn::mlcontextoptions::{RustNNOptions, ScanForm};
 use rustnn::mlgraphbuilder::{MLScanOutputs, MLScanStep};
 use rustnn::operator_enums::MLOperandDataType;
 use rustnn::operators::Operation;
@@ -42,14 +42,14 @@ fn backends() -> Vec<Backend> {
 /// Runs a graph over float32 or float16 inputs; returns the outputs in name order.
 fn run(
     backend: Backend,
-    unroll: bool,
+    form: ScanForm,
     float: MLOperandDataType,
     inputs: &[(&str, &[u64], &[f32])],
     author: impl FnOnce(&mut MLGraphBuilder, &[MLOperand]) -> Vec<(&'static str, MLOperand)>,
 ) -> Vec<Shaped> {
     let half = float == MLOperandDataType::Float16;
     let mut options = RustNNOptions::default();
-    options.unroll_scan = unroll;
+    options.scan_form = form;
     let options = MLContextOptions::new(MLPowerPreference::Default, false)
         .with_rustnn_backend_hint(backend)
         .with_rustnn_options(options);
@@ -122,9 +122,9 @@ fn check(
     assert!(!backends().is_empty());
     for backend in backends() {
         for float in [MLOperandDataType::Float32, MLOperandDataType::Float16] {
-            for unroll in [false, true] {
-                let found = run(backend, unroll, float, inputs, &author);
-                assert_eq!(found, expected, "{backend:?} {float:?} unroll={unroll}");
+            for form in [ScanForm::Auto, ScanForm::Loop, ScanForm::Unrolled] {
+                let found = run(backend, form, float, inputs, &author);
+                assert_eq!(found, expected, "{backend:?} {float:?} {form:?}");
             }
         }
     }
@@ -161,6 +161,50 @@ fn an_affine_recurrence_carries_its_state() {
         },
         &[(vec![2], state.to_vec()), (vec![4, 2], stacked)],
     );
+}
+
+/// Enough steps for a backend that does several per iteration of its loop: 40 divide into blocks,
+/// 37 do not, and 67 have neither a divisor nor a block of their own size.
+#[test]
+fn long_scans_keep_every_step_and_row() {
+    for steps in [40usize, 37, 67] {
+        let gate: Vec<f32> = (0..steps).map(|t| [1., 1., -1., 0.][t * 7 % 4]).collect();
+        let x: Vec<f32> = (0..steps * 6).map(|i| (i * 5 % 13) as f32 - 6.).collect();
+        let bias = [1f32, 0., -1., 2., 0., 1.];
+        let mut state = [0f32, 1., 2., 3., 4., 5.];
+        let initial = state;
+        let mut stacked = Vec::new();
+        for t in 0..steps {
+            for i in 0..6 {
+                state[i] = state[i] * gate[t] + x[t * 6 + i];
+                stacked.push(state[i] + bias[i]);
+            }
+        }
+        let steps = steps as u64;
+        check(
+            &[
+                ("bias", &[2, 3], &bias),
+                ("gate", &[steps, 1, 1], &gate),
+                ("state", &[2, 3], &initial),
+                ("x", &[steps, 2, 3], &x),
+            ],
+            |builder, o| {
+                let scanned = builder
+                    .scan(&[o[2]], &[o[1], o[3]], &[o[0]], |body, at: MLScanStep| {
+                        let kept = body.mul(at.states[0], at.slices[0])?;
+                        let next = body.add(kept, at.slices[1])?;
+                        let shown = body.add(next, at.captures[0])?;
+                        step(vec![next], vec![shown])
+                    })
+                    .expect("scan");
+                vec![
+                    ("final", scanned.states[0]),
+                    ("stacked", scanned.outputs[0]),
+                ]
+            },
+            &[(vec![2, 3], state.to_vec()), (vec![steps, 2, 3], stacked)],
+        );
+    }
 }
 
 #[test]
@@ -316,7 +360,7 @@ fn chunks_with_a_mask_cover_every_length() {
         vec![("next", result.states[0])]
     };
     for backend in backends() {
-        for unroll in [false, true] {
+        for form in [ScanForm::Auto, ScanForm::Loop, ScanForm::Unrolled] {
             for length in 1..=9usize {
                 let prompt: Vec<f32> = (1..=length).map(|token| token as f32).collect();
                 let expected = prompt.iter().fold(0f32, |state, token| 2. * state + token);
@@ -332,9 +376,9 @@ fn chunks_with_a_mask_cover_every_length() {
                         ("x", &[CHUNK as u64, 1], &x),
                     ];
                     let float = MLOperandDataType::Float32;
-                    state = run(backend, unroll, float, &inputs, author).remove(0).1;
+                    state = run(backend, form, float, &inputs, author).remove(0).1;
                 }
-                assert_eq!(state, [expected], "{backend:?} unroll={unroll} {length}");
+                assert_eq!(state, [expected], "{backend:?} {form:?} {length}");
             }
         }
     }
