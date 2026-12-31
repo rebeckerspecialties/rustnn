@@ -1389,6 +1389,7 @@ impl TrtxConverter {
             "scatterND" => Self::add_scatter_nd_op(network, tensor_map, operation)?,
             "argMax" => Self::add_arg_max_op(graph, network, tensor_map, operation)?,
             "argMin" => Self::add_arg_min_op(graph, network, tensor_map, operation)?,
+            "topK" => Self::add_top_k_op(graph, network, tensor_map, operation)?,
 
             // Other operations
             "clamp" => Self::add_clamp_op(graph, network, tensor_map, operation)?,
@@ -9188,6 +9189,164 @@ impl TrtxConverter {
         Ok(())
     }
 
+    /// Where `ITopKLayer` can run a selection along `axis`: the reshape that gives a rank-1
+    /// input the second axis the layer needs, and the axis swap (its own inverse) that moves
+    /// an axis outside the last four, which the layer does not reduce over, to the end.
+    /// Returns `(reshape, permutation, layer axis)`.
+    fn top_k_layout(shape: &[u32], axis: usize) -> (Option<Vec<i64>>, Option<Vec<i32>>, usize) {
+        let rank = shape.len();
+        if rank == 1 {
+            return (Some(vec![1, i64::from(shape[0])]), None, 1);
+        }
+        if rank > 4 && axis < rank - 4 {
+            let mut permutation: Vec<i32> = (0..rank as i32).collect();
+            permutation.swap(axis, rank - 1);
+            return (None, Some(permutation), rank - 1);
+        }
+        (None, None, axis)
+    }
+
+    /// Add topK operation (draft, webnn#987) as one `ITopKLayer`, which returns the values and
+    /// their INT32 indices.
+    fn add_top_k_op<'a>(
+        graph: &GraphInfo,
+        network: &mut trtx::NetworkDefinition<'a>,
+        tensor_map: &mut HashMap<u32, trtx::Tensor<'a>>,
+        operation: &Operation,
+    ) -> Result<(), GraphError> {
+        /// `ITopKLayer::setK`: "Currently only values up to 3840 are supported."
+        const MAX_K: u32 = 3840;
+        let failed = |reason: String| GraphError::ConversionFailed {
+            format: "trtx".to_string(),
+            reason: format!("topK: {reason}"),
+        };
+        let Operation::TopK {
+            input: input_id,
+            k,
+            options,
+            outputs,
+        } = operation
+        else {
+            return Err(failed("expected TopK operation".to_string()));
+        };
+        let descriptor = &graph
+            .operand(*input_id)
+            .ok_or_else(|| failed(format!("input operand {input_id} not in graph")))?
+            .descriptor;
+        let (shape, data_type) = (descriptor.static_or_max_shape(), descriptor.data_type);
+        let options = options.clone().unwrap_or_default();
+        let axis = options
+            .axis
+            .map_or(shape.len().saturating_sub(1), |axis| axis as usize);
+        if shape.len() > 8 || axis >= shape.len() {
+            return Err(failed(format!(
+                "axis {axis} of a rank {} input is not supported",
+                shape.len()
+            )));
+        }
+        if *k > MAX_K {
+            return Err(failed(format!("k {k} exceeds the limit of {MAX_K}")));
+        }
+        let [values_id, indices_id] = outputs[..] else {
+            return Err(failed(format!("expected 2 outputs, got {}", outputs.len())));
+        };
+
+        let input = tensor_map
+            .get(input_id)
+            .ok_or_else(|| failed(format!("input operand {input_id} not found")))?;
+        // UINT8/INT8 are network I/O types in TensorRT; float32 holds them exactly.
+        let narrow = matches!(data_type, DataType::Uint8 | DataType::Int8);
+        let promoted = if narrow {
+            Some(Self::cast_to_float32(network, input)?)
+        } else {
+            None
+        };
+        let input = promoted.as_ref().unwrap_or(input);
+
+        let (reshape, permutation, layer_axis) = Self::top_k_layout(&shape, axis);
+        let laid_out = if reshape.is_some() || permutation.is_some() {
+            let mut shuffle = network
+                .add_shuffle(input)
+                .map_err(|e| failed(format!("input shuffle: {e}")))?;
+            if let Some(dimensions) = &reshape {
+                shuffle
+                    .set_reshape_dimensions(network, dimensions)
+                    .map_err(|e| failed(format!("input reshape: {e}")))?;
+            }
+            if let Some(permutation) = &permutation {
+                shuffle
+                    .set_first_transpose(network, permutation)
+                    .map_err(|e| failed(format!("input transpose: {e}")))?;
+            }
+            Some(
+                shuffle
+                    .output(&*network, 0)
+                    .map_err(|e| failed(format!("input shuffle output: {e}")))?,
+            )
+        } else {
+            None
+        };
+        let direction = if options.ascending {
+            TopKOperation::kMIN
+        } else {
+            TopKOperation::kMAX
+        };
+        let layer = network
+            .add_topk(
+                laid_out.as_ref().unwrap_or(input),
+                direction,
+                *k as i32,
+                Axes::from_bits(1u32 << layer_axis),
+            )
+            .map_err(|e| failed(format!("layer: {e}")))?;
+
+        let mut results = Vec::with_capacity(2);
+        for index in 0..2 {
+            let selected = layer
+                .output(&*network, index)
+                .map_err(|e| failed(format!("layer output {index}: {e}")))?;
+            if reshape.is_none() && permutation.is_none() {
+                results.push(selected);
+                continue;
+            }
+            let mut shuffle = network
+                .add_shuffle(&selected)
+                .map_err(|e| failed(format!("output {index} shuffle: {e}")))?;
+            if reshape.is_some() {
+                shuffle
+                    .set_reshape_dimensions(network, &[i64::from(*k)])
+                    .map_err(|e| failed(format!("output {index} reshape: {e}")))?;
+            }
+            if let Some(permutation) = &permutation {
+                shuffle
+                    .set_first_transpose(network, permutation)
+                    .map_err(|e| failed(format!("output {index} transpose: {e}")))?;
+            }
+            results.push(
+                shuffle
+                    .output(&*network, 0)
+                    .map_err(|e| failed(format!("output {index} shuffle output: {e}")))?,
+            );
+        }
+        let (Some(indices), Some(mut values)) = (results.pop(), results.pop()) else {
+            return Err(failed("missing layer outputs".to_string()));
+        };
+        if narrow {
+            let target = if data_type == DataType::Uint8 {
+                TrtDataType::kUINT8
+            } else {
+                TrtDataType::kINT8
+            };
+            values = network
+                .add_cast(&values, target)
+                .and_then(|cast| cast.output(&*network, 0))
+                .map_err(|e| failed(format!("values cast: {e}")))?;
+        }
+        tensor_map.insert(values_id, values);
+        tensor_map.insert(indices_id, indices);
+        Ok(())
+    }
+
     // ============================================================================
     // Other Operations (2026-01-29)
     // ============================================================================
@@ -14680,6 +14839,27 @@ impl Default for TrtxConverter {
 mod tests {
     use super::*;
     use trtx::DataType as TrtDataType;
+
+    #[test]
+    fn top_k_layout_keeps_the_layer_axis_in_the_last_four() {
+        assert_eq!(
+            TrtxConverter::top_k_layout(&[7], 0),
+            (Some(vec![1, 7]), None, 1)
+        );
+        assert_eq!(TrtxConverter::top_k_layout(&[2, 32], 1), (None, None, 1));
+        assert_eq!(
+            TrtxConverter::top_k_layout(&[2, 3, 4, 5], 0),
+            (None, None, 0)
+        );
+        assert_eq!(
+            TrtxConverter::top_k_layout(&[2, 3, 4, 5, 6], 0),
+            (None, Some(vec![4, 1, 2, 3, 0]), 4)
+        );
+        assert_eq!(
+            TrtxConverter::top_k_layout(&[2, 3, 4, 5, 6], 1),
+            (None, None, 1)
+        );
+    }
 
     #[test]
     fn layer_norm_full_rank_parameter_follows_unsorted_axes() {

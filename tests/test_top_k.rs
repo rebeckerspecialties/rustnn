@@ -4,7 +4,12 @@
 //! Tie and NaN fixtures only assert what the draft guarantees (the selected value multiset
 //! and that each index points at its value), because their order is implementation-defined.
 
-#![cfg(any(feature = "burn-cpu-runtime", feature = "onnx-runtime"))]
+#![cfg(any(
+    feature = "burn-cpu-runtime",
+    feature = "onnx-runtime",
+    feature = "migraphx-runtime",
+    all(feature = "coreml-runtime", target_vendor = "apple")
+))]
 
 use rustnn::backend_selection::Backend;
 use rustnn::mlcontext::{
@@ -23,6 +28,13 @@ fn backends() -> Vec<Backend> {
     if cfg!(feature = "onnx-runtime") && std::env::var_os("ORT_DYLIB_PATH").is_some() {
         backends.push(Backend::Onnx);
     }
+    if cfg!(all(feature = "coreml-runtime", target_vendor = "apple")) {
+        backends.push(Backend::Coreml);
+    }
+    // Without the variable MIGraphX may still be installed, but nothing says a GPU is.
+    if cfg!(feature = "migraphx-runtime") && std::env::var_os("MIGRAPHX_DYLIB_PATH").is_some() {
+        backends.push(Backend::Migraphx);
+    }
     backends
 }
 
@@ -40,7 +52,8 @@ fn run_top_k(
     options: MLTopKOptions,
 ) -> TopK {
     let context_options =
-        MLContextOptions::new(MLPowerPreference::Default, false).with_rustnn_backend_hint(backend);
+        MLContextOptions::new(MLPowerPreference::Default, backend == Backend::Migraphx)
+            .with_rustnn_backend_hint(backend);
     let mut context = MLContext::create(&context_options).expect("context");
     assert_eq!(context.rustnn_backend(), backend);
 

@@ -94,6 +94,9 @@ Rules that hold for every converter:
 
 ### TensorRT-RTX
 
+- `topK` (draft, webnn#987) emits one `ITopKLayer`, whose indices are already int32. A rank-1
+  input gets a leading axis, an axis outside the last four is swapped with the last one, int8
+  and uint8 inputs go through float32, and `k` above the layer's documented limit is rejected.
 - `bloat16`, `float8e4m3` are currently accepted by the converter but not fully implemented.
   Undefined errors are expected until bloat16/fp8 is actually tested
 - `uint8` is legal only at network I/O or through a cast to or from float; internal `uint8`
