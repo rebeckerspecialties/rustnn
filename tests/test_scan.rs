@@ -297,6 +297,49 @@ fn a_scan_takes_computed_operands_and_scalar_constants() {
     );
 }
 
+/// One graph of four steps takes prompts of any length: chunks hand the state on, and a mask
+/// keeps the state unchanged in the unused steps of the last one.
+#[test]
+fn chunks_with_a_mask_cover_every_length() {
+    const CHUNK: usize = 4;
+    let author = |builder: &mut MLGraphBuilder, o: &[MLOperand]| {
+        let descriptor = MLOperandDescriptor::new(MLOperandDataType::Float32, vec![1]);
+        let zero = builder.constant_from_vec(&descriptor, vec![0f32]).unwrap();
+        let result = builder
+            .scan(&[o[0]], &[o[1], o[2]], &[zero], |body, at: MLScanStep| {
+                let doubled = body.add(at.states[0], at.states[0])?;
+                let next = body.add(doubled, at.slices[1])?;
+                let used = body.greater(at.slices[0], at.captures[0])?;
+                step(vec![body.where_(used, next, at.states[0])?], vec![])
+            })
+            .expect("scan");
+        vec![("next", result.states[0])]
+    };
+    for backend in backends() {
+        for unroll in [false, true] {
+            for length in 1..=9usize {
+                let prompt: Vec<f32> = (1..=length).map(|token| token as f32).collect();
+                let expected = prompt.iter().fold(0f32, |state, token| 2. * state + token);
+                let mut state = vec![0f32];
+                for tokens in prompt.chunks(CHUNK) {
+                    let mut x = [99f32; CHUNK];
+                    let mut used = [0f32; CHUNK];
+                    x[..tokens.len()].copy_from_slice(tokens);
+                    used[..tokens.len()].fill(1.);
+                    let inputs: [(&str, &[u64], &[f32]); 3] = [
+                        ("state", &[1], &state),
+                        ("used", &[CHUNK as u64, 1], &used),
+                        ("x", &[CHUNK as u64, 1], &x),
+                    ];
+                    let float = MLOperandDataType::Float32;
+                    state = run(backend, unroll, float, &inputs, author).remove(0).1;
+                }
+                assert_eq!(state, [expected], "{backend:?} unroll={unroll} {length}");
+            }
+        }
+    }
+}
+
 #[test]
 fn one_step_is_the_body_alone() {
     check(

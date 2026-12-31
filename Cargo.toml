@@ -331,6 +331,12 @@ path = "examples/smollm2_coreml_device.rs"
 crate-type = ["staticlib"]
 required-features = ["native-examples", "coreml-runtime"]
 
+[[example]]
+name = "scan_benchmark_device"
+path = "examples/scan_benchmark_device.rs"
+crate-type = ["staticlib"]
+required-features = ["coreml-runtime"]
+
 [lib]
 name = "rustnn"
 crate-type = ["rlib"]

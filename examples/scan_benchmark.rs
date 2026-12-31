@@ -6,11 +6,16 @@
 //!
 //! ```bash
 //! cargo run --release --features onnx-runtime --example scan_benchmark -- \
-//!     --backend onnx --steps 256 --layers 4
+//!     --backend onnx --steps 1024 --chunk 256 --check
 //! ```
 //!
-//! Compare runs with and without `--unroll`: each run is a process of its own, because the
-//! peak memory is that of the process. `--check` runs both and compares the results.
+//! `--chunk` is the length the graph is built for: a prompt of `--steps` tokens takes
+//! `steps / chunk` dispatches that hand the states on. `--unroll --chunk 1` is a prompt fed
+//! token by token without a loop, which WebNN can do today; `--check` runs it as well and
+//! compares the results. Peak memory is that of the process so far, so compare the memory of
+//! two forms in two processes.
+//!
+//! `scan_benchmark_device.rs` is the same program for the iOS app host.
 
 use std::time::Instant;
 
@@ -19,7 +24,7 @@ use rustnn::backend_selection::Backend;
 use rustnn::error::Error;
 use rustnn::mlcontext::{
     MLContext, MLContextOptions, MLGraphBuilder, MLNamedOperands, MLNamedTensors, MLOperand,
-    MLOperandDescriptor, MLPowerPreference, MLTensorDescriptor,
+    MLOperandDescriptor, MLPowerPreference, MLTensor, MLTensorDescriptor,
 };
 use rustnn::mlcontextoptions::RustNNOptions;
 use rustnn::mlgraphbuilder::{MLScanOutputs, MLScanStep};
@@ -31,33 +36,55 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 #[derive(Clone)]
 struct Arguments {
     backend: Backend,
-    accelerated: bool,
+    device: Device,
     float: MLOperandDataType,
     unroll: bool,
     check: bool,
     steps: u64,
+    chunk: Option<u64>,
     layers: usize,
     heads: u64,
     head_size: u64,
     runs: usize,
     save_onnx: Option<String>,
     save_coreml: Option<String>,
+    receipt: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Device {
+    Cpu,
+    Gpu,
+    Npu,
+}
+
+impl Arguments {
+    /// The length that the graph is built for.
+    fn chunk(&self) -> u64 {
+        self.chunk.unwrap_or(self.steps)
+    }
+
+    fn state(&self) -> MLOperandDescriptor {
+        MLOperandDescriptor::new(self.float, vec![self.heads, self.head_size, self.head_size])
+    }
 }
 
 fn arguments() -> Result<Arguments> {
     let mut parsed = Arguments {
         backend: Backend::Onnx,
-        accelerated: false,
+        device: Device::Cpu,
         float: Float32,
         unroll: false,
         check: false,
         steps: 256,
+        chunk: None,
         layers: 4,
         heads: 8,
         head_size: 64,
         runs: 5,
         save_onnx: None,
         save_coreml: None,
+        receipt: None,
     };
     let mut arguments = std::env::args().skip(1);
     while let Some(name) = arguments.next() {
@@ -71,19 +98,32 @@ fn arguments() -> Result<Arguments> {
                     other => return Err(format!("unknown backend {other}").into()),
                 }
             }
-            "--accelerated" => parsed.accelerated = true,
+            "--device" => {
+                parsed.device = match value()?.as_str() {
+                    "cpu" => Device::Cpu,
+                    "gpu" => Device::Gpu,
+                    "npu" => Device::Npu,
+                    other => return Err(format!("unknown device {other}").into()),
+                }
+            }
             "--float16" => parsed.float = Float16,
             "--unroll" => parsed.unroll = true,
             "--check" => parsed.check = true,
             "--steps" => parsed.steps = value()?.parse()?,
+            "--chunk" => parsed.chunk = Some(value()?.parse()?),
             "--layers" => parsed.layers = value()?.parse()?,
             "--heads" => parsed.heads = value()?.parse()?,
             "--head-size" => parsed.head_size = value()?.parse()?,
             "--runs" => parsed.runs = value()?.parse::<usize>()?.max(1),
             "--save-onnx" => parsed.save_onnx = Some(value()?),
             "--save-coreml" => parsed.save_coreml = Some(value()?),
+            "--receipt" => parsed.receipt = Some(value()?),
             other => return Err(format!("unknown argument {other}").into()),
         }
+    }
+    let chunk = parsed.chunk();
+    if chunk == 0 || !parsed.steps.is_multiple_of(chunk) {
+        return Err("--steps must be a multiple of --chunk".into());
     }
     Ok(parsed)
 }
@@ -115,8 +155,9 @@ fn layer(
     noise: &mut Noise,
     a: &Arguments,
     x: MLOperand,
-) -> std::result::Result<MLOperand, Error> {
-    let (steps, heads, size) = (a.steps as u32, a.heads as u32, a.head_size as u32);
+    state: MLOperand,
+) -> std::result::Result<[MLOperand; 2], Error> {
+    let (steps, heads, size) = (a.chunk() as u32, a.heads as u32, a.head_size as u32);
     let width = a.heads * a.head_size;
     let mut weight = |builder: &mut MLGraphBuilder, columns: u64| {
         let descriptor = MLOperandDescriptor::new(a.float, vec![width, columns]);
@@ -142,13 +183,6 @@ fn layer(
     let rate = project(builder, a.heads, &[steps, heads, 1, 1])?;
     let rate = builder.sigmoid(rate)?;
 
-    let state = MLOperandDescriptor::new(a.float, vec![a.heads, a.head_size, a.head_size]);
-    let count = (a.heads * a.head_size * a.head_size) as usize;
-    let state = if a.float == Float16 {
-        builder.constant_from_vec(&state, vec![f16::ZERO; count])?
-    } else {
-        builder.constant_from_vec(&state, vec![0f32; count])?
-    };
     let rule = |body: &mut MLGraphBuilder<'static, 'static>, at: MLScanStep| {
         let [q, k, v, gate, rate] = at.slices[..] else {
             unreachable!("five sequences")
@@ -174,18 +208,29 @@ fn layer(
     let y = builder.reshape(scanned.outputs[0], fixed(&[steps, width as u32]))?;
     let weight = weight(builder, width)?;
     let y = builder.matmul(y, weight)?;
-    Ok(builder.add(x, y)?)
+    Ok([builder.add(x, y)?, scanned.states[0]])
 }
 
+fn state_name(layer: usize) -> String {
+    format!("state_{layer}")
+}
+
+/// Records the graph: `x` and the states in, `y` and the next states out.
 fn author(a: &Arguments, mut builder: MLGraphBuilder) -> Result<(rustnn::GraphInfo, f64)> {
     let start = Instant::now();
-    let shape = vec![a.steps, a.heads * a.head_size];
+    let shape = vec![a.chunk(), a.heads * a.head_size];
     let mut x = builder.input("x", &MLOperandDescriptor::new(a.float, shape))?;
     let mut noise = Noise(0x9E37_79B9_7F4A_7C15);
-    for _ in 0..a.layers {
-        x = layer(&mut builder, &mut noise, a, x)?;
+    let names: Vec<_> = (0..a.layers).map(state_name).collect();
+    let next_names: Vec<_> = names.iter().map(|name| format!("next_{name}")).collect();
+    let mut outputs = MLNamedOperands::new();
+    for (name, next_name) in names.iter().zip(&next_names) {
+        let state = builder.input(name, &a.state())?;
+        let [y, next] = layer(&mut builder, &mut noise, a, x, state)?;
+        outputs.insert(next_name, next);
+        x = y;
     }
-    let outputs = MLNamedOperands::from([("y", x)]);
+    outputs.insert("y", x);
     let graph = builder.finish_graph_info(&outputs)?;
     Ok((graph, start.elapsed().as_secs_f64()))
 }
@@ -215,67 +260,115 @@ fn save(a: &Arguments, format: &str, path: &str) -> Result<()> {
     Ok(())
 }
 
-fn run(a: &Arguments) -> Result<Vec<f32>> {
+fn write(context: &mut MLContext, tensor: &MLTensor, half: bool, values: &[f32]) -> Result<()> {
+    if half {
+        let values: Vec<f16> = values.iter().map(|&v| f16::from_f32(v)).collect();
+        context.write_tensor(tensor, &values)?;
+    } else {
+        context.write_tensor(tensor, values)?;
+    }
+    Ok(())
+}
+
+fn read(context: &mut MLContext, tensor: &MLTensor, half: bool, values: &mut [f32]) -> Result<()> {
+    if half {
+        let mut read = vec![f16::ZERO; values.len()];
+        context.read_tensor(tensor, &mut read)?;
+        for (value, read) in values.iter_mut().zip(read) {
+            *value = read.to_f32();
+        }
+    } else {
+        context.read_tensor(tensor, values)?;
+    }
+    Ok(())
+}
+
+fn run(a: &Arguments) -> Result<(Vec<f32>, serde_json::Value)> {
     let mut tuning = RustNNOptions::default();
     tuning.unroll_scan = a.unroll;
-    let power = MLPowerPreference::Default;
-    let options = MLContextOptions::new(power, a.accelerated)
+    let (accelerated, power) = match a.device {
+        Device::Cpu => (false, MLPowerPreference::Default),
+        Device::Gpu => (true, MLPowerPreference::HighPerformance),
+        Device::Npu => (true, MLPowerPreference::LowPower),
+    };
+    let options = MLContextOptions::new(power, accelerated)
         .with_rustnn_backend_hint(a.backend)
         .with_rustnn_options(tuning);
     let mut context = MLContext::create(&options)?;
+    let device = format!("{:?}", context.rustnn_device());
     let (graph, recorded) = author(a, MLGraphBuilder::new(&mut context)?)?;
     let start = Instant::now();
     let mut graph = MLGraphBuilder::new(&mut context)?.build_graph_info(graph)?;
     let built = start.elapsed().as_secs_f64();
 
-    let shape = vec![a.steps, a.heads * a.head_size];
-    let mut input = MLTensorDescriptor::new(a.float, shape.clone());
-    input.set_writable(true);
-    let input = context.create_tensor(&input)?;
-    let mut output = MLTensorDescriptor::new(a.float, shape.clone());
-    output.set_readable(true);
-    let output = context.create_tensor(&output)?;
-    let count = shape.iter().product::<u64>();
-    let values = Noise(42).values(count, 1.0);
-    let mut result = vec![0f32; count as usize];
-    let half: Vec<f16> = values.iter().map(|&v| f16::from_f32(v)).collect();
+    let half = a.float == Float16;
+    let width = a.heads * a.head_size;
+    let mut tensor = |shape: &[u64]| {
+        let mut descriptor = MLTensorDescriptor::new(a.float, shape.to_vec());
+        descriptor.set_writable(true);
+        descriptor.set_readable(true);
+        context.create_tensor(&descriptor)
+    };
+    let input = tensor(&[a.chunk(), width])?;
+    let output = tensor(&[a.chunk(), width])?;
+    let shape = [a.heads, a.head_size, a.head_size];
+    let mut states = Vec::new();
+    for layer in 0..a.layers {
+        let name = state_name(layer);
+        let pair = [tensor(&shape)?, tensor(&shape)?];
+        states.push((format!("next_{name}"), name, pair));
+    }
+    let zeros = vec![0f32; shape.iter().product::<u64>() as usize];
+    let values = Noise(42).values(a.steps * width, 1.0);
+    let mut result = vec![0f32; values.len()];
+    let chunk = (a.chunk() * width) as usize;
     let mut times = Vec::new();
     for _ in 0..=a.runs {
-        let start = Instant::now();
-        if a.float == Float16 {
-            context.write_tensor(&input, &half)?;
-        } else {
-            context.write_tensor(&input, &values)?;
+        for (_, _, pair) in &states {
+            write(&mut context, &pair[0], half, &zeros)?;
         }
-        context.dispatch(
-            &mut graph,
-            &MLNamedTensors::from([("x", &input)]),
-            &MLNamedTensors::from([("y", &output)]),
-        )?;
-        if a.float == Float16 {
-            let mut read = vec![f16::ZERO; count as usize];
-            context.read_tensor(&output, &mut read)?;
-            result = read.into_iter().map(f16::to_f32).collect();
-        } else {
-            context.read_tensor(&output, &mut result)?;
+        let start = Instant::now();
+        let chunks = values.chunks(chunk).zip(result.chunks_mut(chunk));
+        for (position, (values, result)) in chunks.enumerate() {
+            write(&mut context, &input, half, values)?;
+            let (current, next) = (position % 2, 1 - position % 2);
+            let mut inputs = MLNamedTensors::from([("x", &input)]);
+            let mut outputs = MLNamedTensors::from([("y", &output)]);
+            for (next_name, name, pair) in &states {
+                inputs.insert(name, &pair[current]);
+                outputs.insert(next_name, &pair[next]);
+            }
+            context.dispatch(&mut graph, &inputs, &outputs)?;
+            read(&mut context, &output, half, result)?;
         }
         times.push(start.elapsed().as_secs_f64() * 1e3);
     }
+    if !result.iter().all(|value| value.is_finite()) {
+        return Err("the result has NaN or infinite values".into());
+    }
     let first = times.remove(0);
     times.sort_unstable_by(f64::total_cmp);
-    println!(
-        "{:?} {} steps={} layers={}: record {:.1} ms, build {:.1} ms, first run {first:.1} ms, \
-         median run {:.1} ms, peak memory {:.0} MB",
-        a.backend,
-        if a.unroll { "unrolled" } else { "loop" },
-        a.steps,
-        a.layers,
-        recorded * 1e3,
-        built * 1e3,
-        times[times.len() / 2],
-        peak_memory(),
-    );
-    Ok(result)
+    let median = times[times.len() / 2];
+    let report = serde_json::json!({
+        "backend": format!("{:?}", a.backend),
+        "device": device,
+        "float": format!("{:?}", a.float),
+        "form": if a.unroll { "unrolled" } else { "loop" },
+        "steps": a.steps,
+        "chunk": a.chunk(),
+        "layers": a.layers,
+        "heads": a.heads,
+        "head_size": a.head_size,
+        "record_ms": recorded * 1e3,
+        "build_ms": built * 1e3,
+        "first_run_ms": first,
+        "median_run_ms": median,
+        "runs_ms": times,
+        "tokens_per_second": a.steps as f64 / median * 1e3,
+        "peak_memory_mb": peak_memory(),
+        "load": format!("{:?}", graph.rustnn_load_diagnostics()),
+    });
+    Ok((result, report))
 }
 
 /// Peak resident memory of this process in megabytes.
@@ -291,33 +384,59 @@ fn peak_memory() -> f64 {
     usage.ru_maxrss as f64 * unit / 1e6
 }
 
-fn main() -> Result<()> {
+/// Runs the benchmark; with `--check` also token by token without a loop.
+fn measure(a: &Arguments) -> Result<serde_json::Value> {
+    let (result, report) = run(a)?;
+    if !a.check {
+        return Ok(serde_json::json!({ "run": report }));
+    }
+    let baseline = Arguments {
+        unroll: true,
+        chunk: Some(1),
+        ..a.clone()
+    };
+    let (expected, baseline) = run(&baseline)?;
+    let scale = expected.iter().fold(0f32, |m, v| m.max(v.abs()));
+    let pairs = result.iter().zip(&expected);
+    let error = pairs.fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+    Ok(serde_json::json!({
+        "run": report,
+        "token_by_token": baseline,
+        "relative_error": error / scale,
+    }))
+}
+
+/// Runs the command line; on a device the receipt goes to the app's caches.
+pub fn entry() -> Result<()> {
     let arguments = arguments()?;
-    let saved = [
+    for (format, path) in [
         ("onnx", &arguments.save_onnx),
         ("coreml", &arguments.save_coreml),
-    ];
-    if saved.iter().any(|(_, path)| path.is_some()) {
-        for (format, path) in saved {
-            if let Some(path) = path {
-                save(&arguments, format, path)?;
-            }
+    ] {
+        if let Some(path) = path {
+            return save(&arguments, format, path);
         }
-        return Ok(());
     }
-    let result = run(&arguments)?;
-    if arguments.check {
-        let other = run(&Arguments {
-            unroll: !arguments.unroll,
-            ..arguments
-        })?;
-        let scale = result.iter().fold(0f32, |m, v| m.max(v.abs()));
-        let pairs = result.iter().zip(&other);
-        let error = pairs.fold(0f32, |m, (a, b)| m.max((a - b).abs()));
-        println!(
-            "largest difference relative to the largest value: {:.1e}",
-            error / scale
-        );
+    let measured = measure(&arguments);
+    let report = match &measured {
+        Ok(report) => report.clone(),
+        Err(error) => serde_json::json!({ "error": error.to_string() }),
+    };
+    let text = serde_json::to_string_pretty(&report)?;
+    println!("{text}");
+    if let Some(name) = &arguments.receipt {
+        let mut path = std::path::PathBuf::from(name);
+        if cfg!(target_os = "ios") {
+            path = std::path::Path::new(&std::env::var("HOME")?)
+                .join("Library/Caches")
+                .join(path);
+        }
+        std::fs::write(path, text)?;
     }
-    Ok(())
+    measured.map(|_| ())
+}
+
+#[allow(dead_code)] // The device build enters through `entry`.
+fn main() -> Result<()> {
+    entry()
 }

@@ -159,18 +159,26 @@ The selection order and the per-backend requirements are described in [Backends]
 `examples/scan_benchmark.rs` stacks gated linear attention layers. Each updates a matrix state
 per head once per token, a recurrence that `cumulativeSum`, `gru` and `lstm` cannot express, in
 one `scan` (a prototype for [webnn#559](https://github.com/webmachinelearning/webnn/issues/559)).
-It prints the time to record and build the graph, the run time and the peak memory:
+It prints a JSON report with the time to record and build the graph, the run time and the peak
+memory:
 
 ```bash
 make onnxruntime-download   # then export ORT_DYLIB_PATH as printed
-cargo run --release --features onnx-runtime --example scan_benchmark -- --steps 256
-cargo run --release --features onnx-runtime --example scan_benchmark -- --steps 256 --unroll
+cargo run --release --features onnx-runtime --example scan_benchmark -- \
+    --steps 1024 --chunk 256 --check
 cargo run --release --features coreml-runtime --example scan_benchmark -- \
-    --backend coreml --accelerated --float16 --steps 256
+    --backend coreml --device gpu --float16 --steps 1024 --chunk 256 --check
 ```
 
-`--unroll` replaces the loop by one copy of its body per step, `--check` runs both forms and
-compares the results, and `--save-onnx FILE` or `--save-coreml FILE` writes the converted model.
+`--chunk` is the length the graph is built for: longer prompts take several dispatches that hand
+the states on, so one graph serves every multiple of it. `--unroll` replaces the loop by one copy
+of its body per step. `--check` also runs the prompt token by token without a loop, compares the
+results and reports both speeds. `--save-onnx FILE` and `--save-coreml FILE` write the converted
+model instead.
+
+On an iPhone, build `scan_benchmark_device` like `smollm2_coreml_device` in
+[SmolLM2 on Apple devices](smollm2-on-apple-devices.md), package it without `--data`, and pass
+the same arguments with `--receipt @RECEIPT@` after `--`.
 
 ### Routed mixture-of-experts layer
 
