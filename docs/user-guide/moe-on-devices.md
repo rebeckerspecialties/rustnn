@@ -68,6 +68,22 @@ which weights CoreML keeps decompressed ([Compile routes](../integration/coreml.
 before calling a time a neural engine result. `--plan` of `moe_routed_layer` adds Core ML's compute
 plan to every strategy, also on a phone; it is a plan, not a trace.
 
+### Reference: the Granite model on a MacBook Pro M4 Max
+
+2026-12-31, macOS 27.3.1, two processes for the first two rows. "Reference" is the float32 PyTorch trace.
+
+| Run | Tokens of the three turns | Per token | `private_bytes` |
+|---|---|---|---|
+| Core ML graphs, float16, GPU request, `graph-gather-matmul` | equal the reference | 27 to 33 ms | 18.2 GB |
+| CPU kernel on mapped 8-bit weights | equal `expected.json` | 14 to 15 ms | 30 to 73 MB |
+| Core ML graphs, float16, GPU request, `graph-dense-all` | equal the reference | 32 to 33 ms | 17.8 GB |
+| Core ML graphs, float32, CPU request, `graph-gather-matmul` | equal the reference | 114 to 115 ms | 16.7 GB |
+| Core ML graphs, float16, NPU request, `graph-gather-matmul` | turn 1 equal, turns 2 and 3 differ | 113 to 114 ms | 23.7 GB |
+
+Every layer of the last row is within its limits when it is replayed on the traced inputs (relative error
+1.4e-3, no unexplained expert), so its tokens differ through float16 rounding that adds up over the
+conversation, not through one wrong step. Core ML planned that run for the CPU.
+
 ### Reference: one routed layer on a MacBook Pro M4 Max
 
 2026-12-31, macOS 27.3.1, float16, k = 8, p50 in ms of two processes, every strategy correct unless noted.
@@ -121,9 +137,10 @@ on_device() {  # on_device <receipt> <example arguments>
 }
 
 # A. Synthetic layer at the size of a Granite block, on the GPU and on the neural engine.
-on_device iphone-layer-gpu.json layer --backend coreml --device gpu \
+strategies=graph-dense-all,graph-binned-matmul,graph-split-grouped,graph-dense-conv,graph-ideal
+on_device iphone-layer-gpu.json layer --backend coreml --device gpu --strategies $strategies \
   --dim 1024 --hidden 512 --experts 32 --k 8 --tokens 64
-on_device iphone-layer-npu.json layer --backend coreml --device npu \
+on_device iphone-layer-npu.json layer --backend coreml --device npu --strategies $strategies \
   --dim 1024 --hidden 512 --experts 32 --k 8 --tokens 64
 
 # B. Three chat turns of the whole model on the CPU, from the mapped 8-bit weights.
@@ -132,8 +149,13 @@ on_device iphone-tokens.json granite --model-dir model --trace model/granite_tra
 
 # C. Two real layers as float16 CoreML graphs, checked against the kernel.
 on_device iphone-replay.json granite --model-dir model --trace model/granite_trace.safetensors \
-  --backend coreml --device gpu --replay-layers 2 --generate none
+  --backend coreml --device gpu --replay-layers 2 --generate none \
+  --replay kernel,graph-dense-all,graph-binned-matmul,graph-split-grouped
 ```
+
+A and C leave out `graph-gather-matmul`. Its prefill copies one weight block per token and expert, 1.6 GB
+for 64 tokens at this size. On an iPhone 12 with 4 GB it neither finished in five minutes nor was
+killed, and a report is only written at the end. Its decode runs: add `--scenarios decode`.
 
 Start with A and B. B is the memory result to look at: the weights are clean pages of the app
 bundle, which do not count toward the footprint iOS limits, so `private_bytes` should stay near the
@@ -141,6 +163,38 @@ size of the activations and the key/value cache. What to watch is the time per t
 system drops weight pages under pressure. C holds the layers it replays as float32 and as graph
 constants; raise `--replay-layers` step by step on a phone with 4 GB. The whole model as
 CoreML graphs is a Mac test.
+
+### Reference: iPhone 12
+
+2026-12-31, iOS 26.5, two launches each with a minute of rest between them. The whole model (B), 8-bit
+weights mapped from the app bundle, three chat turns, tokens as in `expected.json`:
+
+| Turn | First token | Per token | `private_bytes`, first / last token | `peak_bytes` | Key/value cache |
+|---|---|---|---|---|---|
+| 1, 48 tokens | 4790 / 3970 ms | 24.3 / 24.0 ms | 23 / 26 MB, 19 / 26 MB | 44 / 42 MB | 11 MB |
+| 2, 45 tokens | 241 / 247 ms | 22.7 / 23.3 ms | 27 / 26 MB, 26 / 26 MB | 44 / 42 MB | 17 MB |
+| 3, 40 tokens | 598 / 639 ms | 24.0 / 24.9 ms | 27 / 29 MB, 27 / 29 MB | 44 / 42 MB | 23 MB |
+
+One routed layer (A), float16, k = 8, p50 in ms, correct unless noted:
+
+| Experts, size | Request | Scenario | dense-all | dense-conv | gather | binned | split | Ideal |
+|---|---|---|---|---|---|---|---|---|
+| 32, 1024 x 512 | CPU | decode | 21.1 / 20.8 | 10.3 (inexact) | 18.0 / 18.7 | 17.7 / 17.6 | 20.0 / 20.0 | 4.4 / 4.4 |
+| | | prefill 64 | 43.3 / 43.2 | 14.2 (inexact) | not run | 59.3 / 59.1 | 30.6 / 30.6 | 24.3 / 24.4 |
+| | GPU | decode | 5.4 / 5.1 | 7.3 / 6.7 | 6.2 / 8.6 | 8.3 / 8.2 | 4.9 / 5.0 | 1.8 / 1.7 |
+| | | prefill 64 | 22.7 / 21.7 | 68.9 / 69.2 | no result | 34.5 / 39.9 | 15.2 / 21.2 | 19.1 / 18.4 |
+| | NPU | decode | 14.5 / 14.7 | 3.4 / 3.3 | 18.9 / 18.1 | 17.6 / 17.6 | 3.7 / 3.5 | 1.1 / 1.2 |
+| | | prefill 64 | 32.5 / 32.7 | 7.0 / 7.0 | not run | 59.1 / 59.2 | 7.7 / 7.7 | 4.3 / 4.5 |
+| 256, 256 x 128 | CPU | decode | 11.6 / 11.6 | 4.6 / 4.6 | not run | 6.8 / 7.0 | 9.9 / 10.0 | 0.14 / 0.14 |
+| | | prefill 512 | 128 / 128 | 115 / 120 | not run | 35.3 / 35.3 | 33.2 / 33.5 | 14.9 / 14.8 |
+| | GPU | decode | 3.7 / 4.1 | 7.5 / 8.8 | not run | 1.3 / 1.3 | 2.9 / 2.9 | 0.21 / 0.22 |
+| | | prefill 512 | 54.7 / 54.9 | 256 / 257 | not run | 50.9 / 46.1 | 42.4 / 42.7 | 18.1 / 18.3 |
+| | NPU | decode | 7.5 / 8.7 | 1.9 / 1.9 | not run | 6.8 / 6.9 | 2.1 / 2.0 | 0.17 / 0.15 |
+| | | prefill 512 | 104 / 103 | 18.3 / 18.3 | not run | 35.2 / 35.2 | 11.8 / 12.0 | 4.5 / 4.5 |
+
+On this phone the Neural Engine is the fastest unit for both sizes, and `graph-dense-conv` the fastest graph
+there that needs no host read. Core ML plans 27 of its 34 operations for the Neural Engine, and none of
+those of `gather` and `binned`.
 
 ## 5. AMD GPU (MIGraphX)
 

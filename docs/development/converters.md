@@ -295,7 +295,7 @@ Rules that hold for every converter:
   cast or a sort decomposition. It is not a movement operation in the float16 passes.
   The axis is counted from the end: with an axis counted from the start the Neural Engine takes
   the operation and selects along the mirrored axis (macOS 27.3.1, M4 Max). Core ML plans `topk`
-  for the CPU then, and never for the GPU. For `k = 1` the value is read back with
+  for the CPU then, and never for the GPU (also on iOS 26.5). For `k = 1` the value is read back with
   `gather_along_axis`, because the kernel returns ±infinity when it only meets NaN.
 
 ### LiteRT
