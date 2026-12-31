@@ -2395,7 +2395,12 @@ impl CoremlMlProgramConverter {
             Self::create_name_argument(operand_name(graph, *input)),
         );
         inputs.insert("k".to_string(), Self::create_int_argument(*k as i32));
-        inputs.insert("axis".to_string(), Self::create_int_argument(axis as i32));
+        // Counted from the end on purpose. The Neural Engine takes `topk` with an axis counted
+        // from the start and then selects along the mirrored axis (macOS 27.3.1, M4 Max:
+        // `[3, 8]` with axis 1 gives the top values of each column); with a negative axis Core ML
+        // keeps the operation on the CPU, where both forms are right.
+        let from_end = axis as i32 - rank as i32;
+        inputs.insert("axis".to_string(), Self::create_int_argument(from_end));
         inputs.insert(
             "ascending".to_string(),
             Self::create_immediate_bool(options.ascending),
@@ -12538,6 +12543,33 @@ impl CoremlMlProgramConverter {
                         vec![output],
                         mil_ops::POW,
                     )?);
+                continue;
+            }
+
+            // For k = 1 the native kernel returns the bound its search started from, not a value
+            // of the input, when it only meets NaN. Read the value through the index instead.
+            if let Operation::TopK { input, k: 1, .. } = op {
+                let mut selection =
+                    self.convert_operation_with_overrides(graph_info, op, &operand_name_overrides)?;
+                let values = selection.outputs[0].clone();
+                let indices = selection.outputs[1].name.clone();
+                selection.outputs[0].name = format!("{}_native", values.name);
+                let x = Self::output_name_for_operand(graph_info, *input, &operand_name_overrides);
+                let gather = HashMap::from([
+                    ("x".to_string(), Self::create_name_argument(x)),
+                    ("indices".to_string(), Self::create_name_argument(indices)),
+                    ("axis".to_string(), selection.inputs["axis"].clone()),
+                    (
+                        "validate_indices".to_string(),
+                        Self::create_immediate_bool(false),
+                    ),
+                ]);
+                main_block.operations.push(selection);
+                main_block.operations.push(Self::create_mil_operation(
+                    mil_ops::GATHER_ALONG_AXIS,
+                    gather,
+                    vec![values],
+                ));
                 continue;
             }
 

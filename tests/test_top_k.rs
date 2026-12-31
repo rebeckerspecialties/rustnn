@@ -3,6 +3,7 @@
 //! Fixtures with unambiguous values compare values and indices exactly on every backend.
 //! Tie and NaN fixtures only assert what the draft guarantees (the selected value multiset
 //! and that each index points at its value), because their order is implementation-defined.
+//! CoreML also runs a sweep of shapes in float16 and float32 for every compute-unit request.
 
 #![cfg(any(
     feature = "burn-cpu-runtime",
@@ -11,6 +12,7 @@
     all(feature = "coreml-runtime", target_vendor = "apple")
 ))]
 
+use half::f16;
 use rustnn::backend_selection::Backend;
 use rustnn::mlcontext::{
     MLContext, MLContextOptions, MLGraphBuilder, MLNamedOperands, MLNamedTensors,
@@ -56,9 +58,28 @@ fn run_top_k(
             .with_rustnn_backend_hint(backend);
     let mut context = MLContext::create(&context_options).expect("context");
     assert_eq!(context.rustnn_backend(), backend);
+    run_in(
+        &mut context,
+        MLOperandDataType::Float32,
+        shape,
+        data,
+        k,
+        options,
+    )
+}
 
-    let mut builder = MLGraphBuilder::new(&mut context).expect("builder");
-    let descriptor = MLOperandDescriptor::new(MLOperandDataType::Float32, shape.to_vec());
+/// Runs one topK of `float` values, float32 or float16, and returns the values widened.
+fn run_in(
+    context: &mut MLContext,
+    float: MLOperandDataType,
+    shape: &[u64],
+    data: &[f32],
+    k: u32,
+    options: MLTopKOptions,
+) -> TopK {
+    let half = float == MLOperandDataType::Float16;
+    let mut builder = MLGraphBuilder::new(context).expect("builder");
+    let descriptor = MLOperandDescriptor::new(float, shape.to_vec());
     let x = builder.input("x", &descriptor).expect("input");
     let selected = builder.top_k_with_options(x, k, options).expect("topK");
     assert_eq!(selected.len(), 2);
@@ -76,30 +97,32 @@ fn run_top_k(
     );
     assert_eq!(
         builder.rustnn_operand_data_type(selected[0]).unwrap(),
-        MLOperandDataType::Float32
+        float
     );
     assert_eq!(
         builder.rustnn_operand_data_type(selected[1]).unwrap(),
         MLOperandDataType::Int32
     );
     let mut graph = builder.build(&graph_outputs).expect("build");
+    drop(builder);
 
     let x_tensor = context
-        .create_tensor(
-            &MLTensorDescriptor::new(MLOperandDataType::Float32, shape.to_vec()).to_writable(),
-        )
+        .create_tensor(&MLTensorDescriptor::new(float, shape.to_vec()).to_writable())
         .unwrap();
     let values_tensor = context
-        .create_tensor(
-            &MLTensorDescriptor::new(MLOperandDataType::Float32, out_shape.clone()).to_readable(),
-        )
+        .create_tensor(&MLTensorDescriptor::new(float, out_shape.clone()).to_readable())
         .unwrap();
     let indices_tensor = context
         .create_tensor(
             &MLTensorDescriptor::new(MLOperandDataType::Int32, out_shape.clone()).to_readable(),
         )
         .unwrap();
-    context.write_tensor(&x_tensor, data).unwrap();
+    if half {
+        let data: Vec<f16> = data.iter().map(|&v| f16::from_f32(v)).collect();
+        context.write_tensor(&x_tensor, &data).unwrap();
+    } else {
+        context.write_tensor(&x_tensor, data).unwrap();
+    }
     let mut inputs = MLNamedTensors::new();
     inputs.insert("x", &x_tensor);
     let mut outputs = MLNamedTensors::new();
@@ -112,7 +135,13 @@ fn run_top_k(
     let count = out_shape.iter().product::<u64>() as usize;
     let mut values = vec![0f32; count];
     let mut indices = vec![0i32; count];
-    context.read_tensor(&values_tensor, &mut values).unwrap();
+    if half {
+        let mut read = vec![f16::ZERO; count];
+        context.read_tensor(&values_tensor, &mut read).unwrap();
+        values = read.into_iter().map(f16::to_f32).collect();
+    } else {
+        context.read_tensor(&values_tensor, &mut values).unwrap();
+    }
     context.read_tensor(&indices_tensor, &mut indices).unwrap();
     TopK {
         values,
@@ -221,5 +250,147 @@ fn invalid_k_and_axis_are_rejected_at_build_time() {
         };
         assert!(builder.top_k_with_options(x, 1, bad_axis).is_err());
         assert!(builder.top_k(x, 8).is_ok());
+    }
+}
+
+/// Core ML plans `topk` for the GPU and the Neural Engine as well as the CPU, each with a kernel
+/// of its own. Every shape runs in both float types under every compute-unit request.
+#[cfg(all(feature = "coreml-runtime", target_vendor = "apple"))]
+mod coreml_compute_units {
+    use super::*;
+
+    fn contexts() -> [(&'static str, MLContext<'static>); 3] {
+        [
+            ("cpu", false, MLPowerPreference::Default),
+            ("gpu", true, MLPowerPreference::HighPerformance),
+            ("npu", true, MLPowerPreference::LowPower),
+        ]
+        .map(|(name, accelerated, power)| {
+            let options =
+                MLContextOptions::new(power, accelerated).with_rustnn_backend_hint(Backend::Coreml);
+            (name, MLContext::create(&options).expect("context"))
+        })
+    }
+
+    /// Checks one selection against a sort of every slice along the axis: the values, in order,
+    /// and that the indices of a slice are distinct and point at those values.
+    fn check(what: &str, shape: &[u64], data: &[f32], k: usize, axis: usize, ascending: bool) {
+        let options = MLTopKOptions {
+            axis: Some(axis as u32),
+            ascending,
+            ..Default::default()
+        };
+        let size = shape[axis] as usize;
+        let inner: usize = shape[axis + 1..].iter().product::<u64>() as usize;
+        let outer: usize = shape[..axis].iter().product::<u64>() as usize;
+        for (unit, context) in &mut contexts() {
+            for float in [MLOperandDataType::Float32, MLOperandDataType::Float16] {
+                let label = format!("{what} {shape:?} k={k} axis={axis} {unit} {float:?}");
+                let out = run_in(context, float, shape, data, k as u32, options.clone());
+                let mut expected_shape = shape.to_vec();
+                expected_shape[axis] = k as u64;
+                assert_eq!(out.shape, expected_shape, "{label}");
+                for slice in 0..outer * inner {
+                    let (o, i) = (slice / inner, slice % inner);
+                    let source: Vec<f32> = (0..size)
+                        .map(|j| data[(o * size + j) * inner + i])
+                        .collect();
+                    let at = |j: usize| (o * k + j) * inner + i;
+                    let values: Vec<f32> = (0..k).map(|j| out.values[at(j)]).collect();
+                    let indices: Vec<i32> = (0..k).map(|j| out.indices[at(j)]).collect();
+                    let mut seen = std::collections::HashSet::new();
+                    for (&index, &value) in indices.iter().zip(&values) {
+                        let found = source.get(index as usize).copied();
+                        assert!(
+                            found == Some(value)
+                                || (value.is_nan() && found.is_some_and(f32::is_nan)),
+                            "{label}: index {index} does not point at {value} in {source:?}"
+                        );
+                        assert!(seen.insert(index), "{label}: index {index} repeats");
+                    }
+                    if source.iter().any(|v| v.is_nan()) {
+                        continue; // Which side a NaN sorts to is implementation-defined.
+                    }
+                    let mut sorted = source;
+                    sorted.sort_unstable_by(f32::total_cmp);
+                    if !ascending {
+                        sorted.reverse();
+                    }
+                    assert_eq!(values, sorted[..k], "{label}");
+                }
+            }
+        }
+    }
+
+    /// Distinct multiples of 1/4, exact in float16, in a scrambled order.
+    fn distinct(count: usize) -> Vec<f32> {
+        let step = (count / 3 + 1..).find(|&s| gcd(s, count) == 1).unwrap();
+        (0..count)
+            .map(|i| ((i * step) % count) as f32 / 4.0 - count as f32 / 8.0)
+            .collect()
+    }
+
+    fn gcd(a: usize, b: usize) -> usize {
+        if b == 0 { a } else { gcd(b, a % b) }
+    }
+
+    #[test]
+    fn every_axis_direction_and_k() {
+        let shapes: [&[u64]; 4] = [&[7], &[5, 32], &[3, 6, 4], &[2, 3, 5, 4]];
+        for shape in shapes {
+            let data = distinct(shape.iter().product::<u64>() as usize);
+            for axis in 0..shape.len() {
+                let size = shape[axis] as usize;
+                for k in [1, size.div_ceil(2), size] {
+                    for ascending in [false, true] {
+                        check("distinct", shape, &data, k, axis, ascending);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The router shapes of the MoE examples: k of the experts for every token.
+    #[test]
+    fn router_shapes() {
+        for (tokens, experts, k) in [(1, 32, 8), (64, 32, 8), (16, 256, 8)] {
+            let data = distinct(tokens * experts);
+            check(
+                "router",
+                &[tokens as u64, experts as u64],
+                &data,
+                k,
+                1,
+                false,
+            );
+        }
+    }
+
+    #[test]
+    fn ties() {
+        let equal = vec![1.5; 24];
+        let few: Vec<f32> = (0..24).map(|i| (i % 3) as f32).collect();
+        for data in [&equal, &few] {
+            for k in [1, 3, 8] {
+                for ascending in [false, true] {
+                    check("ties", &[3, 8], data, k, 1, ascending);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nan_and_infinities() {
+        let (nan, inf) = (f32::NAN, f32::INFINITY);
+        let data = [
+            0.5, nan, 4.0, 1.0, -2.0, 3.0, //
+            nan, nan, 1.0, nan, nan, nan, //
+            inf, -inf, 0.0, 7.0, -7.0, 1.0,
+        ];
+        for k in [1, 2, 6] {
+            for ascending in [false, true] {
+                check("nan", &[3, 6], &data, k, 1, ascending);
+            }
+        }
     }
 }
