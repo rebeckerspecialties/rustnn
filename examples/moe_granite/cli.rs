@@ -1959,6 +1959,19 @@ fn report_tokens(report: &Value) -> Vec<Vec<i64>> {
         .collect()
 }
 
+/// The only type `graph-decoder` has, 8-bit weights and float16 values, or `None` for a strategy that
+/// follows `--precision`.
+fn decoder_precision(generate: &str, requested: &str) -> Result<Option<Precision>> {
+    match (generate, requested) {
+        (DECODER, "auto" | "w8") => Ok(Some(Precision::W8)),
+        (DECODER, other) => bail!(
+            "--generate {DECODER} runs on 8-bit weights and float16 values: --precision {other} has no \
+             effect on it, use w8 or auto"
+        ),
+        _ => Ok(None),
+    }
+}
+
 fn run(args: &Args) -> Result<Value> {
     let threads = set_threads(args.threads);
     if let Some(target) = &args.write_int8 {
@@ -1983,6 +1996,7 @@ fn run(args: &Args) -> Result<Value> {
     let trace = Trace::open(trace_file.bytes(), &model.config)?;
     let mut target = args.target.clone();
     target.carry_state = args.generate == DECODER && args.carry_cache;
+    let fixed_precision = decoder_precision(&args.generate, &args.target.precision)?;
     let context = target.create_context()?;
     if args.plan {
         let mut context = context;
@@ -1993,7 +2007,10 @@ fn run(args: &Args) -> Result<Value> {
         decode_graphs: BTreeMap::new(),
         mapped_graphs: BTreeMap::new(),
         decoder: None,
-        precision: args.target.precision(&context)?,
+        precision: match fixed_precision {
+            Some(precision) => precision,
+            None => args.target.precision(&context)?,
+        },
         context,
     };
     let replayed = replay(args, &mut runner, &model, &trace)?;
@@ -2113,6 +2130,20 @@ pub fn entry(arguments: impl IntoIterator<Item = OsString>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_decoder_refuses_a_precision_it_would_ignore() {
+        for requested in ["auto", "w8"] {
+            assert_eq!(
+                decoder_precision(DECODER, requested).unwrap(),
+                Some(Precision::W8)
+            );
+        }
+        for requested in ["f16", "f32"] {
+            assert!(decoder_precision(DECODER, requested).is_err());
+            assert_eq!(decoder_precision(KERNEL, requested).unwrap(), None);
+        }
+    }
 
     #[test]
     fn bfloat16_widens_exactly() {
