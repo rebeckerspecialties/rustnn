@@ -99,6 +99,7 @@ fn build_coreml_shim() {
     // The shim's `@catch (...)` pulls in the C++ runtime (__cxa_begin_catch,
     // std::terminate); Rust links with -nodefaultlibs, so request libc++.
     println!("cargo:rustc-link-lib=dylib=c++");
+    println!("cargo:rustc-link-lib=framework=CoreVideo");
 }
 
 /// Hash `source_files` into `OUT_DIR/<output_name>` so a backend can key its on-disk cache on

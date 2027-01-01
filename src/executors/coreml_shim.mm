@@ -17,11 +17,13 @@
 // 2 = Objective-C NSException caught, 3 = non-Objective-C (C++) exception caught.
 
 #import <CoreML/CoreML.h>
+#import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
 #import <TargetConditionals.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <string.h>
 
 extern "C" {
 
@@ -166,6 +168,62 @@ int rustnn_coreml_array_view(void *data, const int64_t *shape, const int64_t *st
     } @catch (...) {
         rustnn_copy_err(err, err_len, @"exception creating native tensor view");
         return 3;
+    }
+}
+
+// Zeroed IOSurface memory for `height` rows of `width` float16 values without padding between
+// them. `*out` is a retained pixel buffer. Returns 1 when the system cannot provide it.
+int rustnn_coreml_surface_new(size_t width, size_t height, void **out) {
+    *out = NULL;
+    NSDictionary *attributes = @{(__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey : @{}};
+    CVPixelBufferRef buffer = NULL;
+    CVReturn status = CVPixelBufferCreate(NULL, width, height, kCVPixelFormatType_OneComponent16Half,
+                                          (__bridge CFDictionaryRef)attributes, &buffer);
+    if (status != kCVReturnSuccess || buffer == NULL) {
+        return 1;
+    }
+    if (CVPixelBufferGetBytesPerRow(buffer) != 2 * width ||
+        CVPixelBufferLockBaseAddress(buffer, 0) != kCVReturnSuccess) {
+        CVPixelBufferRelease(buffer);
+        return 1;
+    }
+    memset(CVPixelBufferGetBaseAddress(buffer), 0, 2 * width * height);
+    CVPixelBufferUnlockBaseAddress(buffer, 0);
+    *out = buffer;
+    return 0;
+}
+
+// Gives the processor access to the surface and returns its address, or NULL.
+void *rustnn_coreml_surface_lock(void *buffer) {
+    CVPixelBufferRef pixels = (CVPixelBufferRef)buffer;
+    if (CVPixelBufferLockBaseAddress(pixels, 0) != kCVReturnSuccess) {
+        return NULL;
+    }
+    return CVPixelBufferGetBaseAddress(pixels);
+}
+
+void rustnn_coreml_surface_unlock(void *buffer) {
+    CVPixelBufferUnlockBaseAddress((CVPixelBufferRef)buffer, 0);
+}
+
+void rustnn_coreml_surface_release(void *buffer) {
+    CVPixelBufferRelease((CVPixelBufferRef)buffer);
+}
+
+// Retained array over the surface; the last dimension of `shape` is its width.
+int rustnn_coreml_surface_view(void *buffer, const int64_t *shape, size_t rank, void **out) {
+    *out = NULL;
+    @try {
+        NSMutableArray<NSNumber *> *dimensions = [NSMutableArray arrayWithCapacity:rank];
+        for (size_t i = 0; i < rank; ++i) {
+            [dimensions addObject:@(shape[i])];
+        }
+        MLMultiArray *array = [[MLMultiArray alloc] initWithPixelBuffer:(CVPixelBufferRef)buffer
+                                                                  shape:dimensions];
+        *out = (__bridge_retained void *)array;
+        return array == nil;
+    } @catch (...) {
+        return 1;
     }
 }
 

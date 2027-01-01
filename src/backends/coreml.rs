@@ -414,12 +414,24 @@ impl<'context> MLBackendContext<'context> for CoremlContext {
 
     fn create_tensor(&mut self, descriptor: &MLTensorDescriptor) -> crate::error::Result<MLTensor> {
         let n = tensor_byte_len(descriptor);
-        let storage =
-            CoremlTensorStorage::new(descriptor.data_type(), n, self.options.reuse_tensor_storage)
-                .map_err(|e| Error::TensorCreationError {
-                    source: e.into(),
-                    descriptor: descriptor.clone(),
-                })?;
+        let width = descriptor.shape().last().copied().unwrap_or(1) as usize;
+        let surface = self.options.reuse_tensor_storage && self.options.surface_tensors;
+        let surface = surface
+            .then(|| CoremlTensorStorage::new_surface(descriptor.data_type(), n, width))
+            .flatten();
+        self.statistics.surface_allocations += u64::from(surface.is_some());
+        let storage = surface
+            .map_or_else(
+                || {
+                    let reuse = self.options.reuse_tensor_storage;
+                    CoremlTensorStorage::new(descriptor.data_type(), n, reuse)
+                },
+                Ok,
+            )
+            .map_err(|e| Error::TensorCreationError {
+                source: e.into(),
+                descriptor: descriptor.clone(),
+            })?;
         self.statistics.native_allocations += u64::from(storage.is_native());
         self.tensors.push(CoremlTensor { storage });
         Ok(MLTensor {

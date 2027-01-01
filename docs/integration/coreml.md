@@ -331,6 +331,14 @@ input and output.
 Buffers of at least 16 KiB are page-aligned for CoreML's output-backing performance
 recommendation; smaller scalar and index buffers use 16-byte alignment.
 
+With `surface_tensors` as well, float16 tensors of at least 16 KiB whose last dimension is a
+multiple of 32 are in IOSurface memory, which the Neural Engine reads and writes in place. From
+other memory CoreML copies every input and output on the CPU. On an iPhone 12, a language model
+whose key/value cache passes through its graphs as tensors needed 13 ms of processor time per
+token without it and 4.5 ms with it, and 58 and 52 ms in all.
+`CoremlTensorStatistics::surface_allocations` counts these tensors. `write_tensor` and
+`read_tensor` work as before. The option defaults to `false`.
+
 When supported, `outputBackings` proposes the destination array to CoreML. Only a returned
 array with the same object identity counts as accepted. Backings require a fully static
 graph (including intermediate operands) and a fixed output feature. A fixed-size output

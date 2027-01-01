@@ -293,6 +293,11 @@ pub struct CoremlOptions {
     /// Defaults to false. Enable to evaluate the experimental native storage path;
     /// otherwise the byte-buffer reference implementation remains in use.
     pub reuse_tensor_storage: bool,
+    /// With `reuse_tensor_storage`, keep float16 tensors in IOSurface memory, which the neural
+    /// engine reads and writes in place; from other memory CoreML copies every input and output.
+    /// Applies to tensors of at least 16 KiB whose last dimension is a multiple of 32; the
+    /// others stay in ordinary memory. Defaults to false.
+    pub surface_tensors: bool,
     /// Propose persistent destination arrays as CoreML output backings.
     /// Defaults to true. Flexible output features are excluded. CoreML may decline
     /// compatible backings; the backend then copies into its owned storage.
@@ -350,6 +355,7 @@ impl Default for CoremlOptions {
     fn default() -> Self {
         Self {
             reuse_tensor_storage: false,
+            surface_tensors: false,
             output_backings: true,
             float16_precision: CoremlFloat16Precision::Native,
             compile_route: CoremlCompileRoute::Auto,
@@ -382,6 +388,8 @@ pub struct CoremlTensorStatistics {
     pub last_compute_units: &'static str,
     /// Native tensor buffer allocations, including capacity growth.
     pub native_allocations: u64,
+    /// Those of them in IOSurface memory; see [`CoremlOptions::surface_tensors`].
+    pub surface_allocations: u64,
     /// Bytes explicitly read into user-provided host buffers.
     pub host_read_bytes: u64,
     /// Bytes explicitly written from user-provided host buffers.

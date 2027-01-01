@@ -112,6 +112,84 @@ fn identity(
     }
 }
 
+/// Adds a float16 step to a carried tensor four times, with the output of one dispatch as the
+/// input of the next, and returns the sums and the number of tensors in IOSurface memory.
+fn accumulate(shape: &[u64], surfaces: bool, accelerated: bool) -> (Vec<half::f16>, u64) {
+    let mut options = RustNNOptions::default();
+    options.coreml.reuse_tensor_storage = true;
+    options.coreml.surface_tensors = surfaces;
+    let mut context = MLContext::create(
+        &MLContextOptions::new(MLPowerPreference::LowPower, accelerated)
+            .with_rustnn_backend_hint(Backend::Coreml)
+            .with_rustnn_options(options),
+    )
+    .unwrap();
+    let count = shape.iter().product::<u64>() as usize;
+    let descriptor = MLOperandDescriptor::new(MLOperandDataType::Float16, shape.to_vec());
+    let mut graph = {
+        let mut builder = MLGraphBuilder::new(&mut context).unwrap();
+        let total = builder.input("total", &descriptor).unwrap();
+        let step = builder.input("step", &descriptor).unwrap();
+        let sum = builder.add(total, step).unwrap();
+        builder
+            .build(&MLNamedOperands::from([("sum", sum)]))
+            .unwrap()
+    };
+    let step = tensor(&mut context, MLOperandDataType::Float16, shape);
+    let mut from = tensor(&mut context, MLOperandDataType::Float16, shape);
+    let mut to = tensor(&mut context, MLOperandDataType::Float16, shape);
+    for round in 0..4 {
+        // A tensor the graph has read takes new values from the host.
+        let values: Vec<_> = (0..count)
+            .map(|i| half::f16::from_f32((i % 251) as f32 + round as f32))
+            .collect();
+        context
+            .write_tensor(&step, bytemuck::cast_slice::<_, u8>(&values))
+            .unwrap();
+        context
+            .dispatch(
+                &mut graph,
+                &MLNamedTensors::from([("total", &from), ("step", &step)]),
+                &MLNamedTensors::from([("sum", &to)]),
+            )
+            .unwrap();
+        std::mem::swap(&mut from, &mut to);
+    }
+    let sums = bytemuck::pod_collect_to_vec(&read(&mut context, &from));
+    (sums, statistics(&context).surface_allocations)
+}
+
+#[test]
+fn surface_tensors_carry_values_between_dispatches() {
+    let expected = |count: usize| -> Vec<_> {
+        (0..count)
+            .map(|i| half::f16::from_f32((i % 251) as f32 * 4.0 + 6.0))
+            .collect()
+    };
+    for accelerated in [false, true] {
+        // Rows of 64 values fit a surface. Rows of 65 would need padding, and 8 KiB is too
+        // small to be worth one: both stay in ordinary memory.
+        for (shape, surfaces) in [
+            ([1, 2, 64, 64], 3),
+            ([1, 2, 64, 65], 0),
+            ([1, 1, 64, 64], 0),
+        ] {
+            let count = shape.iter().product::<u64>() as usize;
+            let case = format!("{shape:?} accelerated {accelerated}");
+            assert_eq!(
+                accumulate(&shape, true, accelerated),
+                (expected(count), surfaces),
+                "{case}"
+            );
+            assert_eq!(
+                accumulate(&shape, false, accelerated),
+                (expected(count), 0),
+                "{case}"
+            );
+        }
+    }
+}
+
 #[test]
 fn reuse_identity_preserves_native_types_and_owned_results() {
     let cases: [(MLOperandDataType, Vec<u8>); 3] = [

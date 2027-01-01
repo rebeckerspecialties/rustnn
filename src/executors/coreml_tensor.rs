@@ -44,6 +44,13 @@ pub(crate) enum CoremlTensorStorage {
 pub(crate) struct NativeTensor {
     data: NonNull<u8>,
     layout: Layout,
+    /// The pixel buffer that owns `data`, or null for memory from the allocator.
+    surface: *mut c_void,
+    /// Values in a row of the surface.
+    width: usize,
+    /// The processor may use `data`. Always true without a surface; with one, dispatch takes the
+    /// access away and the next use by the processor asks for it again.
+    accessible: bool,
     capacity: usize,
     dtype: DataType,
     view: *mut AnyObject,
@@ -63,7 +70,14 @@ impl Drop for NativeTensor {
             if !self.view.is_null() {
                 let _: () = msg_send![self.view, release];
             }
-            dealloc(self.data.as_ptr(), self.layout);
+            if self.surface.is_null() {
+                dealloc(self.data.as_ptr(), self.layout);
+            } else {
+                if self.accessible {
+                    rustnn_coreml_surface_unlock(self.surface);
+                }
+                rustnn_coreml_surface_release(self.surface);
+            }
         }
     }
 }
@@ -81,6 +95,9 @@ impl NativeTensor {
         Ok(Self {
             data,
             layout,
+            surface: ptr::null_mut(),
+            width: 0,
+            accessible: true,
             capacity,
             dtype,
             view: ptr::null_mut(),
@@ -88,18 +105,53 @@ impl NativeTensor {
         })
     }
 
-    fn bytes(&self, len: usize) -> Result<&[u8], GraphError> {
+    /// Float16 storage in an IOSurface with rows of `width` values, or `None` when rows of that
+    /// width would need padding or the system refuses.
+    fn new_surface(dtype: DataType, capacity: usize, width: usize) -> Option<Self> {
+        // Surface rows start at multiples of 64 bytes.
+        let row = width * 2;
+        if dtype != DataType::Float16 || row == 0 || !row.is_multiple_of(64) || capacity < 16384 {
+            return None;
+        }
+        let mut surface = ptr::null_mut();
+        // SAFETY: the function writes a retained pixel buffer or null; this value owns it.
+        let status = unsafe { rustnn_coreml_surface_new(width, capacity / row, &mut surface) };
+        (status == 0 && !surface.is_null()).then(|| Self {
+            data: NonNull::dangling(),
+            layout: Layout::new::<u8>(),
+            surface,
+            width,
+            accessible: false,
+            capacity,
+            dtype,
+            view: ptr::null_mut(),
+            shape: Vec::new(),
+        })
+    }
+
+    /// The memory, for use by the processor.
+    fn data(&mut self) -> Result<NonNull<u8>, GraphError> {
+        if !self.accessible {
+            // SAFETY: `surface` is the live pixel buffer this value owns.
+            let data = unsafe { rustnn_coreml_surface_lock(self.surface) };
+            self.data = NonNull::new(data.cast()).ok_or_else(|| failed("surface not readable"))?;
+            self.accessible = true;
+        }
+        Ok(self.data)
+    }
+
+    fn bytes(&mut self, len: usize) -> Result<&[u8], GraphError> {
         if len > self.capacity {
             return Err(failed("tensor storage shorter than logical size"));
         }
-        Ok(unsafe { std::slice::from_raw_parts(self.data.as_ptr(), len) })
+        Ok(unsafe { std::slice::from_raw_parts(self.data()?.as_ptr(), len) })
     }
 
     fn write(&mut self, bytes: &[u8]) -> Result<(), GraphError> {
         if bytes.len() > self.capacity {
             return Err(failed("write exceeds tensor capacity"));
         }
-        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), self.data.as_ptr(), bytes.len()) };
+        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), self.data()?.as_ptr(), bytes.len()) };
         Ok(())
     }
 
@@ -111,7 +163,26 @@ impl NativeTensor {
         if length > self.capacity || descriptor.data_type != self.dtype {
             return Err(failed("native tensor shape/type exceeds owned storage"));
         }
-        if self.view.is_null() || self.shape != shape {
+        let whole_surface = !self.surface.is_null()
+            && length == self.capacity
+            && shape.last() == Some(&(self.width as i64));
+        if (self.view.is_null() || self.shape != shape) && whole_surface {
+            let mut view = ptr::null_mut();
+            // SAFETY: the pixel buffer is live, and its size is that of `shape`.
+            let status = unsafe {
+                rustnn_coreml_surface_view(self.surface, shape.as_ptr(), shape.len(), &mut view)
+            };
+            if status != 0 || view.is_null() {
+                return Err(failed("surface tensor view"));
+            }
+            unsafe {
+                if !self.view.is_null() {
+                    let _: () = msg_send![self.view, release];
+                }
+            }
+            self.view = view;
+            self.shape = shape;
+        } else if self.view.is_null() || self.shape != shape {
             let mut strides = vec![1i64; shape.len()];
             for i in (0..shape.len().saturating_sub(1)).rev() {
                 strides[i] = strides[i + 1]
@@ -120,9 +191,10 @@ impl NativeTensor {
             }
             let mut view = ptr::null_mut();
             let mut error = [0u8; 1024];
+            let data = self.data()?;
             let status = unsafe {
                 rustnn_coreml_array_view(
-                    self.data.as_ptr().cast(),
+                    data.as_ptr().cast(),
                     shape.as_ptr(),
                     strides.as_ptr(),
                     shape.len(),
@@ -146,6 +218,11 @@ impl NativeTensor {
             self.view = view;
             self.shape = shape;
         }
+        if whole_surface && self.accessible {
+            // SAFETY: undoes the lock of `data`; nothing borrows the memory here.
+            unsafe { rustnn_coreml_surface_unlock(self.surface) };
+            self.accessible = false;
+        }
         Ok(self.view)
     }
 }
@@ -159,6 +236,12 @@ impl CoremlTensorStorage {
         } else {
             Ok(Self::Host(vec![0; capacity.max(1)]))
         }
+    }
+
+    /// Storage the neural engine uses in place, where the type and the row width allow it.
+    pub(crate) fn new_surface(dtype: DataType, capacity: usize, width: usize) -> Option<Self> {
+        NativeTensor::new_surface(dtype, capacity, width)
+            .map(|native| Self::Native(Mutex::new(native)))
     }
 
     pub(crate) fn is_native(&self) -> bool {
@@ -544,22 +627,21 @@ unsafe fn copy_output(
             layout.count,
         )?);
     }
+    let target = destination.data()?.as_ptr();
     if layout.contiguous {
         // Overlap is legal if CoreML returns another view of the proposed backing.
-        unsafe { ptr::copy(source, destination.data.as_ptr(), logical) };
+        unsafe { ptr::copy(source, target, logical) };
     } else {
         let element = kind.element_size();
         let source_end = source
             .addr()
             .checked_add(layout.storage_byte_length)
             .ok_or_else(|| failed("output address overflow"))?;
-        let destination_end = destination
-            .data
-            .as_ptr()
+        let destination_end = target
             .addr()
             .checked_add(logical)
             .ok_or_else(|| failed("destination address overflow"))?;
-        if source.addr() < destination_end && destination.data.as_ptr().addr() < source_end {
+        if source.addr() < destination_end && target.addr() < source_end {
             // Per-element memmove is insufficient for an overlapping transpose:
             // an early destination write can destroy a later source element.
             let gathered = unsafe { read_array_storage(source, &layout, element) };
@@ -571,7 +653,7 @@ unsafe fn copy_output(
             unsafe {
                 ptr::copy(
                     source.add(layout.byte_offset(index)),
-                    destination.data.as_ptr().add(index * element),
+                    target.add(index * element),
                     element,
                 )
             };
@@ -591,6 +673,16 @@ unsafe extern "C" {
         out: *mut *mut AnyObject,
         error: *mut c_char,
         error_length: usize,
+    ) -> i32;
+    fn rustnn_coreml_surface_new(width: usize, height: usize, out: *mut *mut c_void) -> i32;
+    fn rustnn_coreml_surface_lock(buffer: *mut c_void) -> *mut c_void;
+    fn rustnn_coreml_surface_unlock(buffer: *mut c_void);
+    fn rustnn_coreml_surface_release(buffer: *mut c_void);
+    fn rustnn_coreml_surface_view(
+        buffer: *mut c_void,
+        shape: *const i64,
+        rank: usize,
+        out: *mut *mut AnyObject,
     ) -> i32;
     fn rustnn_coreml_predict_backed(
         model: *mut AnyObject,
@@ -613,6 +705,27 @@ unsafe fn rustnn_coreml_array_view(
     _out: *mut *mut AnyObject,
     _error: *mut c_char,
     _length: usize,
+) -> i32 {
+    1
+}
+#[cfg(not(target_vendor = "apple"))]
+unsafe fn rustnn_coreml_surface_new(_width: usize, _height: usize, _out: *mut *mut c_void) -> i32 {
+    1
+}
+#[cfg(not(target_vendor = "apple"))]
+unsafe fn rustnn_coreml_surface_lock(_buffer: *mut c_void) -> *mut c_void {
+    ptr::null_mut()
+}
+#[cfg(not(target_vendor = "apple"))]
+unsafe fn rustnn_coreml_surface_unlock(_buffer: *mut c_void) {}
+#[cfg(not(target_vendor = "apple"))]
+unsafe fn rustnn_coreml_surface_release(_buffer: *mut c_void) {}
+#[cfg(not(target_vendor = "apple"))]
+unsafe fn rustnn_coreml_surface_view(
+    _buffer: *mut c_void,
+    _shape: *const i64,
+    _rank: usize,
+    _out: *mut *mut AnyObject,
 ) -> i32 {
     1
 }

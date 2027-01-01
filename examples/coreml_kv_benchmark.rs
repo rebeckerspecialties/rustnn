@@ -182,7 +182,7 @@ fn statistics(context: &MLContext<'_>) -> Result<CoremlTensorStatistics> {
 }
 
 fn statistics_json(s: CoremlTensorStatistics) -> Value {
-    json!({"last_compute_units":s.last_compute_units,"native_allocations":s.native_allocations,
+    json!({"last_compute_units":s.last_compute_units,"native_allocations":s.native_allocations,"surface_allocations":s.surface_allocations,
         "host_read_bytes":s.host_read_bytes,"host_write_bytes":s.host_write_bytes,
         "native_input_bindings":s.native_input_bindings,"input_copy_bytes":s.input_copy_bytes,
         "output_backings_requested":s.output_backings_requested,"output_backings_accepted":s.output_backings_accepted,
@@ -199,6 +199,7 @@ fn statistics_delta(
     }
     subtract!(
         native_allocations,
+        surface_allocations,
         host_read_bytes,
         host_write_bytes,
         native_input_bindings,
@@ -217,6 +218,7 @@ fn add_statistics(total: &mut CoremlTensorStatistics, delta: CoremlTensorStatist
     }
     add!(
         native_allocations,
+        surface_allocations,
         host_read_bytes,
         host_write_bytes,
         native_input_bindings,
