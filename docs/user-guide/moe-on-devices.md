@@ -232,13 +232,38 @@ graphs are built:
 | B, 2 threads | 21 to 23 ms | 32 to 34 ms | 77 to 94 mJ | 39 MB | 28 MB | 0 |
 
 The first token after 18 new prompt tokens takes 149 to 170 ms with D, and after 40 new ones 245 to 286 ms:
-a pass takes as long for 8 tokens as for one. The graphs are ready 72 to 78 s after the first launch of a new
-install and 7 to 8 s after the next.
+a pass takes as long for 8 tokens as for one. The graphs are ready 70 to 78 s after the first launch of a new
+install, also of an update, and 7 to 8 s after the next.
 
-D leaves the GPU free and the processor nearly so, and is two to three times slower than B. Choose it for
-long prompts, for generation that runs beside other work, and where energy counts. It is not the run that
+D needs a fraction of B's processor time and is two to three times slower. It is not the run that
 moves the least memory: it evaluates all 32 experts, so every pass reads all 1.3 GB of weights, where
-B reads the 8 selected ones, about 0.43 GB.
+B reads the 8 selected ones, about 0.43 GB. The processor energy above leaves out what the Neural Engine and
+the memory use, and the next runs show that this is not small.
+
+Two hundred seconds of generation on 2027-01-01, each from a phone in the nominal thermal state except where
+noted, alone and beside a Metal scene at 60 frames per second: three full-screen passes at 1170 x 2532,
+about 15 ms of GPU time per frame. The phone was on USB power with the screen at its lowest brightness. First
+and last 40 s of two launches each, D with 6 layers per graph, B with 2 threads, `--sustain 200`:
+
+| Run | Per token, first / last 40 s | Frames per second, first / last 40 s | Processor time per second, on performance cores | Thermal state at the end |
+|---|---|---|---|---|
+| Scene alone | | 59.9 / 59.9, 59.9 / 59.9 | 0.1 s, 0 | nominal, nominal |
+| D alone | 52.1 / 53.2 ms, 52.1 / 53.3 ms | | 0.1 s, 0.1 s | nominal, serious |
+| B alone | 26.1 / 37.5 ms, 27.1 / 40.0 ms | | 1.7 s, 1.6 to 1.7 s | fair, serious |
+| D and the scene | 71.8 / 68.9 ms, 70.8 / 68.4 ms | 59.7 / 43.6, 59.8 / 40.4 | 0.4 to 0.5 s, 0 | serious, serious |
+| B and the scene | 36.0 / 50.2 ms (started warm), 33.2 / 49.9 ms | 59.9 / 48.3, 59.9 / 49.0 | 1.7 s, 0.9 to 1.6 s | serious, serious |
+| D and the scene, `--pace 150` | 150 ms | 59.9 / 59.9, 59.9 / 59.9 | 0.3 s, 0 | fair, nominal |
+| B and the scene, `--pace 150` | 150 ms | 59.9 / 59.9, 59.9 / 59.9 | 0.6 s, 0.3 to 0.4 s | nominal, nominal |
+
+Generating as fast as the phone can costs the scene its frame rate once the phone is warm: after 75 to 85 s
+with B and about two minutes with D, which then costs more frames than B. At one token every 150 ms, roughly
+reading speed, neither disturbs it. Beside the scene iOS runs the processor's part of D on efficiency cores at
+a low clock, which is why a token takes 70 ms there and not 52.
+
+So pace generation that runs beside other work. At the same pace D takes half of B's processor time, the
+scene's 0.1 s included, and none of it on performance cores. D is also the run for long prompts. B is the
+one for the shortest time to an answer and the smallest footprint, in bursts: alone it loses about a third of
+its speed within three minutes.
 
 One routed layer (A), float16, k = 8, p50 in ms, correct unless noted:
 
