@@ -173,9 +173,15 @@ impl<'context, 'builder> MLBackendBuilder<'context, 'builder> for CoremlBuilder 
         let use_asset = use_asset && !cache_moves_route;
         // An in-memory asset decompresses compressed weights when it loads: on an M4 Max the
         // Neural Engine then holds and reads twice the bytes, and 8-bit weights gain nothing
-        // over float16. From a compiled bundle they stay compressed. Intel Macs keep the asset:
-        // they have no Neural Engine and run a bundle on the CPU only.
-        let keeps_compressed = !cfg!(all(target_os = "macos", target_arch = "x86_64"));
+        // over float16. From a compiled bundle they stay compressed.
+        //
+        // A GPU request keeps the asset. With several large compressed `matmul` weights from a
+        // bundle, Core ML sometimes gives a `matmul` the weight of another one: wrong results,
+        // or a process abort when the shapes differ (macOS 27.3.1, M4 Max; three weights of
+        // 16 MB are enough). Intel Macs keep it too: they have no Neural Engine and run a
+        // bundle on the CPU only.
+        let keeps_compressed = self.device_type != DeviceType::Gpu
+            && !cfg!(all(target_os = "macos", target_arch = "x86_64"));
         let use_asset =
             use_asset && !(keeps_compressed && has_compressed_constants(&converted.data));
         // Core ML's in-memory asset cannot plan a stateful program ("Failed to build the

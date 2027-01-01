@@ -150,11 +150,20 @@ lists what is recognized.
 - A program with compressed weights, in this form or as `constexpr_affine_dequantize`, loads
   from a compiled bundle (`CoremlLoadRoute::CompiledUrl` or `RustExport`) even when it has
   float16 operands under the `Native` lowering, which otherwise
-  [stay on the in-memory route](#compiled-bundle-cache). Intel Macs are the exception: they have
-  no Neural Engine and run a bundle on the CPU only. An in-memory
+  [stay on the in-memory route](#compiled-bundle-cache). Two cases keep the in-memory route: a GPU
+  request, because of the fault below, and Intel Macs, which have no Neural Engine and run a
+  bundle on the CPU only. An in-memory
   asset decompresses them when it loads. On an M4 Max (macOS 27.3.1) the Neural Engine then held
   101 MB for 32 experts of 1024 x 512 and took 4.9 ms, the same as with float16 weights; from a
   bundle it held 51 MB and took 0.55 ms.
+- On the GPU, Core ML can give a `matmul` the compressed weight of another one when a bundle has
+  several large ones. The results are then wrong, or the process aborts because the shapes differ
+  ("'mps.matmul' op contracting dimensions differ"). It varies from one process to the next: on an
+  M4 Max (macOS 27.3.1) it happened with three weights of 16 MB and not with three of 8 MB. The
+  same weights in memory, in float16, or on the CPU and the Neural Engine were right in every run.
+  The [compiled-bundle cache](#compiled-bundle-cache), the `RustExport` route and a carried state
+  load a bundle on every request, so do not combine them with a GPU request for a model with large
+  8-bit weights.
 - With `float16_precision = Exact`, a graph with float16 operands keeps the literal chain.
 
 ## Compiled-bundle cache

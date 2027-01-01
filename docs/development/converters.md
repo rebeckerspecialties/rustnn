@@ -193,8 +193,8 @@ Rules that hold for every converter:
     (`BlockwiseConstants::add_authored`). `constexpr_affine_dequantize` keeps the forms it can
     express. A scale or zero point shared with another quantization operation that stays
     arithmetic keeps the arithmetic, because that lowering may store it in another shape.
-  - The backend loads a program with a `constexpr_*` constant from a compiled bundle, except on
-    Intel Macs. An in-memory asset holds the constants decompressed.
+  - The backend loads a program with a `constexpr_*` constant from a compiled bundle, except for
+    a GPU request and on Intel Macs. An in-memory asset holds the constants decompressed.
   - The exact float16 lowering of a graph with float16 operands keeps the literal chain: in
     its Pipeline the compressed constant returned `+0` where the literal chain returns `-0`
     (macOS 27.3, CPU).

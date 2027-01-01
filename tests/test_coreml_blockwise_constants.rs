@@ -552,17 +552,22 @@ fn exact_float16_graphs_keep_the_literal_chain() {
 }
 
 /// An in-memory asset holds 8-bit weights decompressed, so a program with compressed constants
-/// loads from a compiled bundle. The same program with float weights stays in memory.
+/// loads from a compiled bundle. The same program with float weights stays in memory, and so
+/// does every program for the GPU, where Core ML can mix up compressed weights from a bundle.
 #[test]
 fn compressed_weights_load_from_a_bundle() {
-    for compressed in [true, false] {
-        let route = Program::InMemory.route(compressed);
+    for (device_type, compressed) in [
+        (DeviceType::Cpu, true),
+        (DeviceType::Cpu, false),
+        (DeviceType::Npu, true),
+        (DeviceType::Npu, false),
+        (DeviceType::Gpu, true),
+        (DeviceType::Gpu, false),
+    ] {
+        let route = Program::InMemory.route(compressed && device_type != DeviceType::Gpu);
         let mut context = MLContext::create(
-            &MLContextOptions::new(MLPowerPreference::Default, false).with_rustnn_device_hint(
-                BackendDevice::Coreml {
-                    device_type: DeviceType::Cpu,
-                },
-            ),
+            &MLContextOptions::new(MLPowerPreference::Default, device_type != DeviceType::Cpu)
+                .with_rustnn_device_hint(BackendDevice::Coreml { device_type }),
         )
         .unwrap();
         let float = |shape| MLOperandDescriptor::new(DataType::Float32, shape);
@@ -587,7 +592,10 @@ fn compressed_weights_load_from_a_bundle() {
         let Some(LoadDiagnostics::Coreml(diagnostics)) = graph.rustnn_load_diagnostics() else {
             panic!("no CoreML load diagnostics");
         };
-        assert_eq!(diagnostics.route, route, "compressed {compressed}");
+        assert_eq!(
+            diagnostics.route, route,
+            "{device_type:?}, compressed {compressed}"
+        );
         let descriptor = MLTensorDescriptor::new(DataType::Float32, vec![1, 2]);
         let descriptor = descriptor.to_readable().to_writable();
         let input = context.create_tensor(&descriptor).unwrap();
@@ -602,6 +610,10 @@ fn compressed_weights_load_from_a_bundle() {
             .unwrap();
         let mut actual = [0.0f32; 2];
         context.read_tensor(&output, &mut actual).unwrap();
-        assert_eq!(actual, [-2.0, 10.0], "compressed {compressed}");
+        assert_eq!(
+            actual,
+            [-2.0, 10.0],
+            "{device_type:?}, compressed {compressed}"
+        );
     }
 }
