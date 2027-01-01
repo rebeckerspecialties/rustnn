@@ -169,7 +169,7 @@ scalar reference. `topK` is the draft operation of
 | `graph-gather-matmul` | One WebNN graph that selects the weight blocks with `gather` and applies them with `matmul`: the portable indexed matmul |
 | `graph-binned-matmul` | One WebNN graph that packs the tokens of each expert into bins of fixed width with integer operators and multiplies every bin by its expert's weights: the grouped indexed matmul without a host read. The number of bins has a static bound that holds for every routing, so skew cannot overflow it. The Granite example's `--replay` also takes `graph-binned-matmul:N` for a bin width of N tokens |
 | `graph-split-grouped` | Two WebNN graphs split at `topK`: the host reads the ids, packs fixed per-expert buckets (`--bucket-slack`) and a second graph multiplies them; overflowing buckets take extra dispatches |
-| `graph-dense-conv` | Only with `--strategies`: every expert as 1x1 convolutions, one group per expert, and a sum weighted by zero for the experts a token did not select. A form that the Neural Engine runs; on Core ML's CPU its float16 sums exceed the error limit |
+| `graph-dense-conv` | Only with `--strategies`: every expert as 1x1 convolutions, one group per expert, and a sum weighted by zero for the experts a token did not select. A form that the Neural Engine runs; on Core ML's CPU its float16 sums exceed the error limit. `graph-dense-conv:N` pads the hidden vector of every expert with zeros to N values ([why](moe-on-devices.md#a-layer-of-a-published-model)) |
 | `graph-ideal` | Only with `--strategies`: a bound, not a strategy. The needed rows go to experts fixed at build time, so it shows the time left if routing and weight selection were free |
 
 The scenarios are single-token decode, prefill, prefill where every token selects the same
@@ -205,7 +205,9 @@ iPhone, MIGraphX and TensorRT-RTX.
 
 Burn CPU is a reference interpreter: keep `--dim`, `--hidden` and `--tokens` small there.
 `--norm` selects the routing weights (`softmax-over-topk`, `softmax-then-topk`,
-`softmax-then-topk-renormalized`). The process exits with an error when a strategy is
+`softmax-then-topk-renormalized`). `--layer FILE` runs a layer of a published model instead, with
+an input that the model computed: [A layer of a published model](moe-on-devices.md#a-layer-of-a-published-model).
+The process exits with an error when a strategy is
 incorrect; a strategy a backend cannot build is reported as failed with its error.
 
 #### A published MoE checkpoint

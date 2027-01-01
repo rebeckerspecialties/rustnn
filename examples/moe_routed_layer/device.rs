@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 
 const ON_DEVICE: bool = cfg!(any(
@@ -26,6 +26,65 @@ pub fn output_path(path: &Path) -> PathBuf {
     match std::env::var_os("HOME") {
         Some(home) if ON_DEVICE => PathBuf::from(home).join("Library/Caches").join(path),
         _ => path.to_path_buf(),
+    }
+}
+
+/// Read-only mapping of a file: pages load on first touch and stay clean, so the system
+/// can drop them without writing anything back.
+#[derive(Debug)]
+pub struct FileMap {
+    #[cfg(unix)]
+    pointer: *mut libc::c_void,
+    #[cfg(unix)]
+    len: usize,
+    #[cfg(not(unix))]
+    bytes: Vec<u8>,
+}
+
+impl FileMap {
+    #[cfg(unix)]
+    pub fn open(path: &Path) -> Result<Self> {
+        use std::os::fd::AsRawFd;
+        let file = std::fs::File::open(path).with_context(|| format!("{}", path.display()))?;
+        let len = file.metadata()?.len() as usize;
+        // SAFETY: a private read-only mapping of a file that stays open for the call.
+        let pointer = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        ensure!(pointer != libc::MAP_FAILED, "mapping {}", path.display());
+        Ok(Self { pointer, len })
+    }
+
+    #[cfg(not(unix))]
+    pub fn open(path: &Path) -> Result<Self> {
+        Ok(Self {
+            bytes: std::fs::read(path)?,
+        })
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        #[cfg(unix)]
+        // SAFETY: the mapping is `len` readable bytes until `drop`.
+        unsafe {
+            std::slice::from_raw_parts(self.pointer.cast(), self.len)
+        }
+        #[cfg(not(unix))]
+        &self.bytes
+    }
+}
+
+#[cfg(unix)]
+impl Drop for FileMap {
+    fn drop(&mut self) {
+        // SAFETY: unmaps exactly what `open` mapped.
+        unsafe { libc::munmap(self.pointer, self.len) };
     }
 }
 

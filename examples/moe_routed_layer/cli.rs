@@ -26,8 +26,6 @@ use rustnn::mlcontextoptions::BackendStatistics;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-// This example reads no input files.
-#[allow(dead_code)]
 mod device;
 mod graphs;
 mod kernels;
@@ -86,6 +84,11 @@ struct Args {
     experts: usize,
     #[arg(long, default_value_t = 2)]
     k: usize,
+    /// Run a layer of a published model instead: a file of `scripts/moe_layer_from_checkpoint.py`,
+    /// inside the app on a device. It sets the sizes, `k` and the normalization, and its input
+    /// replaces the fixtures: `decode` takes its first token and `prefill` the first `--tokens`.
+    #[arg(long)]
+    layer: Option<PathBuf>,
     /// softmax-over-topk, softmax-then-topk or softmax-then-topk-renormalized.
     #[arg(long, default_value = "softmax-over-topk")]
     norm: String,
@@ -192,7 +195,20 @@ struct ScenarioReport {
     distinct_experts_routed: usize,
     largest_expert_load: usize,
     expert_weight_bytes: usize,
+    /// Agreement with the results in a layer file, relative to their largest magnitude.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    layer_file: Option<LayerFile>,
     strategies: Vec<StrategyReport>,
+}
+
+#[derive(Serialize, Debug, Clone)]
+struct LayerFile {
+    ids_match: bool,
+    weight_error: f32,
+    /// Of the scalar reference, which the strategies are held to.
+    reference_error: f32,
+    /// What rounding the expert weights to 8 bits changes.
+    rounding_error: f32,
 }
 
 struct Scenario {
@@ -252,7 +268,7 @@ fn exceeds(value: f32, limit: f32) -> bool {
 fn ids_must_match(fixture: &Fixture, limits: Limits) -> bool {
     match fixture.kind {
         FixtureKind::Ties => false,
-        FixtureKind::Random => fixture
+        FixtureKind::Random | FixtureKind::Model => fixture
             .layer
             .selection_margin(&fixture.x)
             .is_none_or(|margin| margin > limits.margin),
@@ -288,9 +304,15 @@ fn verify(
             },
         );
         (max_abs, scale) = max_abs_error(y, &expected);
+        // Outputs of a model can be far below 1, where an absolute limit would hide an error.
+        let least = if fixture.kind == FixtureKind::Model {
+            f32::MIN_POSITIVE
+        } else {
+            1.0
+        };
         if exceeds(weight_error, limits.value) {
             failure = Some(format!("routing weights differ by {weight_error}"));
-        } else if exceeds(max_abs, limits.value * scale.max(1.0)) {
+        } else if exceeds(max_abs, limits.value * scale.max(least)) {
             failure = Some(format!("output differs by {max_abs} at scale {scale}"));
         } else if ids_must_match && !ids_match_reference {
             failure = Some("expert ids differ from the reference on an unambiguous fixture".into());
@@ -448,43 +470,77 @@ fn failed(name: &str, kind: &'static str, error: &anyhow::Error) -> StrategyRepo
     }
 }
 
+/// Checks the scalar reference against the results in a layer file.
+fn compare_with_file(fixture: &Fixture, routing: &Routing) -> Result<Option<LayerFile>> {
+    let Some(expected) = &fixture.expected else {
+        return Ok(None);
+    };
+    let relative = |actual: &[f32], expected: &[f32]| {
+        let (error, scale) = max_abs_error(actual, expected);
+        error / scale
+    };
+    let report = LayerFile {
+        ids_match: routing.ids == expected.routing.ids,
+        weight_error: max_abs_error(&routing.weights, &expected.routing.weights).0,
+        reference_error: relative(&fixture.layer.reference(&fixture.x, routing), &expected.y),
+        rounding_error: relative(&expected.y, &expected.y_unrounded),
+    };
+    ensure!(
+        report.ids_match
+            && !exceeds(report.weight_error, Limits::F32.value)
+            && !exceeds(report.reference_error, Limits::F32.value),
+        "the reference disagrees with the layer file: {report:?}"
+    );
+    Ok(Some(report))
+}
+
 fn run_scenario(
     args: &Args,
     context: &mut MLContext,
     precision: Precision,
     scenario: &Scenario,
+    opened: Option<&Fixture>,
 ) -> Result<ScenarioReport> {
-    let shape = FixtureShape {
-        tokens: scenario.tokens,
-        dim: args.dim,
-        hidden: args.hidden,
-        experts: args.experts,
-        k: args.k,
+    let fixture = match opened {
+        Some(opened) => opened.first(scenario.tokens)?,
+        None => {
+            let shape = FixtureShape {
+                tokens: scenario.tokens,
+                dim: args.dim,
+                hidden: args.hidden,
+                experts: args.experts,
+                k: args.k,
+            };
+            let norm = RouterNorm::parse(&args.norm)?;
+            let mut fixture = Fixture::new(scenario.kind, shape, norm, args.seed)?;
+            if precision == Precision::W8 {
+                // The rounding belongs to the weights: strategies are judged against the same ones.
+                fixture.layer = graphs::rounded_to_int8(&fixture.layer);
+            }
+            fixture
+        }
     };
-    let norm = RouterNorm::parse(&args.norm)?;
-    let mut fixture = Fixture::new(scenario.kind, shape, norm, args.seed)?;
-    if precision == Precision::W8 {
-        // The rounding belongs to the weights: strategies are judged against the same ones.
-        fixture.layer = graphs::rounded_to_int8(&fixture.layer);
-    }
-    let fixture = fixture;
     let layer = &fixture.layer;
+    let (experts, k) = (layer.experts, layer.k);
     let reference_routing = layer.route(&fixture.x);
     let margin = layer.selection_margin(&fixture.x);
+    let layer_file = compare_with_file(&fixture, &reference_routing)?;
     let wanted = |name: &str| {
         args.strategies
             .as_ref()
             .is_none_or(|list| list.split(',').any(|s| s.trim() == name))
     };
-    let bucket = graphs::balanced_bucket(scenario.tokens, args.k, args.experts, args.bucket_slack);
+    let bucket = graphs::balanced_bucket(scenario.tokens, k, experts, args.bucket_slack);
     let scratch_rows = if args.scratch_rows == 0 {
-        bucket * args.experts
+        bucket * experts
     } else {
         args.scratch_rows
     };
 
     let mut strategies = Vec::new();
-    if wanted("kernel-decode-direct") {
+    // The host kernels read float32 weights, which a stored layer has only for float graphs.
+    let has_floats = !layer.gate.is_empty();
+    if has_floats && wanted("kernel-decode-direct") {
         strategies.push(kernel_report(
             args,
             "kernel-decode-direct",
@@ -493,7 +549,7 @@ fn run_scenario(
             kernels::decode_direct,
         )?);
     }
-    if wanted("kernel-prefill-grouped") {
+    if has_floats && wanted("kernel-prefill-grouped") {
         strategies.push(kernel_report(
             args,
             "kernel-prefill-grouped",
@@ -503,9 +559,15 @@ fn run_scenario(
         )?);
     }
     let tokens = scenario.tokens;
-    let named = graphs::NAMED_STRATEGIES
-        .into_iter()
-        .filter(|name| args.strategies.is_some() && wanted(name));
+    let named = args
+        .strategies
+        .iter()
+        .flat_map(|list| list.split(','))
+        .map(str::trim)
+        .filter(|name| {
+            let base = name.split(':').next().unwrap_or(name);
+            base != *name && name.starts_with("graph-") || graphs::NAMED_STRATEGIES.contains(&base)
+        });
     let listed = graphs::GRAPH_STRATEGIES
         .into_iter()
         .filter(|name| wanted(name));
@@ -525,27 +587,30 @@ fn run_scenario(
                 )
             },
         );
-        strategies.push(report.unwrap_or_else(|error| failed(name, "graph", &error)));
+        let mut report = report.unwrap_or_else(|error| failed(name, "graph", &error));
+        report.name = name.to_string();
+        strategies.push(report);
     }
 
     Ok(ScenarioReport {
         name: scenario.name.to_string(),
-        fixture: scenario.kind.name(),
+        fixture: fixture.kind.name(),
         tokens: scenario.tokens,
-        dim: args.dim,
-        hidden: args.hidden,
-        experts: args.experts,
-        k: args.k,
-        router_norm: norm.name(),
+        dim: layer.dim,
+        hidden: layer.hidden,
+        experts,
+        k,
+        router_norm: layer.norm.name(),
         selection_margin: margin,
         ids_must_match: ids_must_match(&fixture, Limits::of(precision)),
-        distinct_experts_routed: reference_routing.distinct_experts(args.experts),
+        distinct_experts_routed: reference_routing.distinct_experts(experts),
         largest_expert_load: reference_routing
-            .counts(args.experts)
+            .counts(experts)
             .into_iter()
             .max()
             .unwrap_or(0),
         expert_weight_bytes: layer.expert_weight_bytes(),
+        layer_file,
         strategies,
     })
 }
@@ -554,6 +619,16 @@ fn run(args: &Args) -> Result<Value> {
     ensure!(args.k <= args.experts, "k must not exceed experts");
     let mut context = args.target.create_context()?;
     let precision = args.target.precision(&context)?;
+    let mut opened = args
+        .layer
+        .as_ref()
+        .map(|path| Fixture::open(&device::input_path(path)))
+        .transpose()?;
+    if let Some(opened) = &mut opened
+        && precision != Precision::W8
+    {
+        opened.layer.load_floats();
+    }
     let scenarios = [
         Scenario {
             name: "decode",
@@ -587,8 +662,11 @@ fn run(args: &Args) -> Result<Value> {
             .scenarios
             .as_ref()
             .is_none_or(|list| list.split(',').any(|s| s.trim() == scenario.name));
-        if selected {
-            reports.push(run_scenario(args, &mut context, precision, scenario)?);
+        // A layer file brings one input; the other scenarios are routings designed for a fixture.
+        let possible = opened.is_none() || matches!(scenario.name, "decode" | "prefill");
+        if selected && possible {
+            let report = run_scenario(args, &mut context, precision, scenario, opened.as_ref())?;
+            reports.push(report);
         }
     }
     Ok(json!({
@@ -885,6 +963,116 @@ mod tests {
         }
     }
 
+    /// Writes what `scripts/moe_layer_from_checkpoint.py` writes, for a random layer whose results
+    /// come from the scalar reference.
+    fn write_layer_file(path: &std::path::Path, spoil: bool) {
+        use safetensors::{Dtype, tensor::TensorView};
+        let (tokens, dim, hidden, experts, k) = (6, 12, 10, 6, 2);
+        let shape = FixtureShape {
+            tokens,
+            dim,
+            hidden,
+            experts,
+            k,
+        };
+        let random = Fixture::new(FixtureKind::Random, shape, RouterNorm::SoftmaxThenTopK, 5);
+        let Fixture { layer, x, .. } = random.unwrap();
+        let layer = graphs::rounded_to_int8(&layer);
+        let routing = layer.route(&x);
+        let mut y = layer.reference(&x, &routing);
+        if spoil {
+            y[3] += 0.01;
+        }
+        let bytes =
+            |values: &[f32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let ids = routing.ids.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut tensors = vec![
+            (
+                "router".to_string(),
+                Dtype::F32,
+                vec![dim, experts],
+                bytes(&layer.router),
+            ),
+            ("x".to_string(), Dtype::F32, vec![tokens, dim], bytes(&x)),
+            ("y".to_string(), Dtype::F32, vec![tokens, dim], bytes(&y)),
+            (
+                "y_unrounded".to_string(),
+                Dtype::F32,
+                vec![tokens, dim],
+                bytes(&y),
+            ),
+            ("ids".to_string(), Dtype::I32, vec![tokens, k], ids),
+            (
+                "weights".to_string(),
+                Dtype::F32,
+                vec![tokens, k],
+                bytes(&routing.weights),
+            ),
+        ];
+        for (name, values, inputs, outputs) in [
+            ("gate", &layer.gate, dim, hidden),
+            ("up", &layer.up, dim, hidden),
+            ("down", &layer.down, hidden, dim),
+        ] {
+            let mut rows = Vec::new();
+            for block in values.chunks_exact(inputs * outputs) {
+                for output in 0..outputs {
+                    rows.extend(block[output..].iter().step_by(outputs));
+                }
+            }
+            let (stored, scale) =
+                graphs::quantize(&[experts * outputs, inputs], &[experts * outputs, 1], &rows);
+            let stored = stored.into_iter().map(|v| v as u8).collect();
+            tensors.push((
+                name.to_string(),
+                Dtype::I8,
+                vec![experts, outputs, inputs],
+                stored,
+            ));
+            let name = format!("{name}.row_scale");
+            tensors.push((name, Dtype::F32, vec![experts, outputs], bytes(&scale)));
+        }
+        let views = tensors.iter().map(|(name, dtype, shape, data)| {
+            let view = TensorView::new(*dtype, shape.clone(), data).unwrap();
+            (name.as_str(), view)
+        });
+        let metadata = [
+            ("norm", layer.norm.name().to_string()),
+            ("experts", experts.to_string()),
+            ("k", k.to_string()),
+            ("dim", dim.to_string()),
+            ("hidden", hidden.to_string()),
+        ];
+        let metadata = metadata.map(|(key, value)| (key.to_string(), value));
+        safetensors::serialize_to_file(views, Some(metadata.into()), path).unwrap();
+    }
+
+    #[test]
+    #[cfg(feature = "burn-cpu-runtime")]
+    fn a_layer_file_runs_from_its_8_bit_rows_and_as_floats() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("layer.safetensors");
+        write_layer_file(&path, false);
+        let mut args = small_args("softmax-over-topk");
+        args.layer = Some(path);
+        args.tokens = 6;
+        let graphs = "graph-dense-all,graph-gather-matmul,graph-dense-conv,graph-dense-conv:13";
+        args.strategies = Some(graphs.to_string());
+        for precision in ["w8", "f32"] {
+            args.target.precision = precision.to_string();
+            let report = run(&args).unwrap();
+            assert!(all_correct(&report), "{report:#}");
+            let scenarios = report["scenarios"].as_array().unwrap();
+            assert_eq!(scenarios.len(), 2);
+            for scenario in scenarios {
+                // The file sets the sizes and the normalization, not the arguments.
+                assert_eq!(scenario["router_norm"], "softmax-then-topk");
+                assert_eq!(scenario["layer_file"]["ids_match"], json!(true));
+                assert_eq!(scenario["strategies"].as_array().unwrap().len(), 4);
+            }
+        }
+    }
+
     /// Core ML's `sigmoid` put this layer 1% off on the Neural Engine of an M4 Max.
     #[test]
     #[cfg(all(
@@ -908,6 +1096,19 @@ mod tests {
         let value = |name: &str| result[name].as_f64().unwrap();
         let error = value("max_abs_error") / value("error_scale");
         assert!(error < 3e-3, "relative error {error:.1e}");
+    }
+
+    #[test]
+    #[cfg(feature = "burn-cpu-runtime")]
+    fn a_layer_file_with_other_results_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("layer.safetensors");
+        write_layer_file(&path, true);
+        let mut args = small_args("softmax-over-topk");
+        args.layer = Some(path);
+        args.tokens = 6;
+        let error = run(&args).unwrap_err().to_string();
+        assert!(error.contains("disagrees with the layer file"), "{error}");
     }
 
     #[test]

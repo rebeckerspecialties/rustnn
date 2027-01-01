@@ -41,6 +41,7 @@ use rustnn::operator_options::{
 };
 
 use super::kernels::expert_order;
+pub use super::model::Part;
 use super::model::{MoeLayer, RouterNorm, Routing};
 
 /// Host-boundary traffic of one layer evaluation, counted at the call sites.
@@ -488,12 +489,38 @@ fn expert_constants(
     precision: Precision,
     layer: &MoeLayer,
 ) -> Result<ExpertConstants> {
-    let (e, d, h) = (layer.experts, layer.dim, layer.hidden);
+    let experts = layer.experts;
+    let mut constant = |part: Part| {
+        let [inputs, outputs] = part.shape(layer);
+        let (shape, scales) = ([experts, inputs, outputs], [experts, 1, outputs]);
+        match &layer.stored {
+            Some(stored) if precision == Precision::W8 => {
+                let (rows, scale) = stored.rows(layer, part, 0, experts);
+                let columns = transposed(rows, inputs, outputs);
+                dequantized(builder, precision, &shape, &scales, columns, scale)
+            }
+            _ => {
+                let values = layer.floats(part, 0, experts);
+                precision.weight(builder, &shape, &scales, &values)
+            }
+        }
+    };
     Ok(ExpertConstants {
-        gate: precision.weight(builder, &[e, d, h], &[e, 1, h], &layer.gate)?,
-        up: precision.weight(builder, &[e, d, h], &[e, 1, h], &layer.up)?,
-        down: precision.weight(builder, &[e, h, d], &[e, 1, d], &layer.down)?,
+        gate: constant(Part::Gate)?,
+        up: constant(Part::Up)?,
+        down: constant(Part::Down)?,
     })
+}
+
+/// Blocks of `[outputs, inputs]` to blocks of `[inputs, outputs]`.
+fn transposed(rows: &[i8], inputs: usize, outputs: usize) -> Vec<i8> {
+    let mut columns = Vec::with_capacity(rows.len());
+    for block in rows.chunks_exact(inputs * outputs) {
+        for input in 0..inputs {
+            columns.extend(block[input..].iter().step_by(inputs));
+        }
+    }
+    columns
 }
 
 /// `sum_j weights[t, j] * selected[t, j, :]` for `selected [tokens, k, dim]`.
@@ -685,12 +712,30 @@ pub struct DenseConv<'context> {
 const LARGEST_EXTENT: usize = 16384;
 
 impl<'context> DenseConv<'context> {
+    /// `hidden` is the size of each expert's hidden vector in the graph: that of the layer, or
+    /// more, which adds zeros. The Neural Engine of an M4 Max reads the filters of some sizes,
+    /// 1024 and 1088 among them, several times slower than those of their neighbours.
     pub fn new(
         context: &mut MLContext<'context>,
         precision: Precision,
         layer: &MoeLayer,
         tokens: usize,
+        hidden: usize,
     ) -> Result<Self> {
+        ensure!(
+            hidden >= layer.hidden,
+            "an expert has {} hidden values",
+            layer.hidden
+        );
+        let wide = MoeLayer {
+            hidden,
+            router: Vec::new(),
+            gate: Vec::new(),
+            up: Vec::new(),
+            down: Vec::new(),
+            stored: None,
+            ..*layer
+        };
         let inner = SingleGraph::build(
             context,
             precision,
@@ -698,9 +743,9 @@ impl<'context> DenseConv<'context> {
             tokens,
             |builder, x, ids, weights| {
                 let filter = |builder: &mut MLGraphBuilder, part, first, count| {
-                    dense_filter(builder, precision, layer, part, first, count)
+                    dense_filter(builder, precision, [layer, &wide], part, first, count)
                 };
-                dense_conv_body(builder, precision, layer, tokens, [x, ids, weights], filter)
+                dense_conv_body(builder, precision, &wide, tokens, [x, ids, weights], filter)
             },
         )
         .context("building the dense-conv graph")?;
@@ -751,50 +796,44 @@ impl<'context> DenseConv<'context> {
     }
 }
 
-/// One of the three matrices of every expert.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Part {
-    Gate,
-    Up,
-    Down,
-}
-
-impl Part {
-    /// `[inputs, outputs]` of one expert's matrix.
-    fn shape(self, layer: &MoeLayer) -> [usize; 2] {
-        match self {
-            Self::Gate | Self::Up => [layer.dim, layer.hidden],
-            Self::Down => [layer.hidden, layer.dim],
-        }
-    }
-}
-
-/// `[experts, inputs, outputs]` to filters `[experts * outputs, inputs, 1, 1]`.
+/// The matrices of `count` experts from `first` as filters `[count * outputs, inputs, 1, 1]`, with
+/// the zeros that widen every expert of `layer` to the hidden size of `wide`.
 fn dense_filter(
     builder: &mut MLGraphBuilder,
     precision: Precision,
-    layer: &MoeLayer,
+    [layer, wide]: [&MoeLayer; 2],
     part: Part,
     first: usize,
     count: usize,
 ) -> Result<MLOperand> {
     let [inputs, outputs] = part.shape(layer);
-    let values = match part {
-        Part::Gate => &layer.gate,
-        Part::Up => &layer.up,
-        Part::Down => &layer.down,
-    };
-    let values = &values[first * inputs * outputs..][..count * inputs * outputs];
-    let mut filter = vec![0.0; values.len()];
+    let [wide_inputs, wide_outputs] = part.shape(wide);
+    let (shape, scales) = (
+        [count * wide_outputs, wide_inputs, 1, 1],
+        [count * wide_outputs, 1, 1, 1],
+    );
+    let row = |expert: usize, output: usize| (expert * wide_outputs + output) * wide_inputs;
+    if let (Some(stored), Precision::W8) = (&layer.stored, precision) {
+        let (rows, scale) = stored.rows(layer, part, first, count);
+        let mut filter = vec![0; shape[0] * wide_inputs];
+        let mut wide_scale = vec![1.0; shape[0]];
+        for (at, (values, scale)) in rows.chunks_exact(inputs).zip(scale).enumerate() {
+            let (expert, output) = (at / outputs, at % outputs);
+            filter[row(expert, output)..][..inputs].copy_from_slice(values);
+            wide_scale[expert * wide_outputs + output] = *scale;
+        }
+        return dequantized(builder, precision, &shape, &scales, filter, &wide_scale);
+    }
+    let mut filter = vec![0.0; shape[0] * wide_inputs];
+    let values = layer.floats(part, first, count);
     for (expert, values) in values.chunks_exact(inputs * outputs).enumerate() {
-        for (input, row) in values.chunks_exact(outputs).enumerate() {
-            for (output, &value) in row.iter().enumerate() {
-                filter[(expert * outputs + output) * inputs + input] = value;
+        for (input, values) in values.chunks_exact(outputs).enumerate() {
+            for (output, &value) in values.iter().enumerate() {
+                filter[row(expert, output) + input] = value;
             }
         }
     }
-    let shape = [count * outputs, inputs, 1, 1];
-    precision.weight(builder, &shape, &[shape[0], 1, 1, 1], &filter)
+    precision.weight(builder, &shape, &scales, &filter)
 }
 
 /// `x / (1 + exp(-x))`, which is `x * sigmoid(x)`.
@@ -931,9 +970,21 @@ impl<'context> Ideal<'context> {
                     let scales = [shape[0], 1, shape[2]];
                     precision.weight(builder, &shape, &scales, &values[..block])
                 };
-                let gate = constant(builder, &layer.gate, [experts, dim, hidden])?;
-                let up = constant(builder, &layer.up, [experts, dim, hidden])?;
-                let down = constant(builder, &layer.down, [experts, hidden, dim])?;
+                let gate = constant(
+                    builder,
+                    &layer.floats(Part::Gate, 0, experts),
+                    [experts, dim, hidden],
+                )?;
+                let up = constant(
+                    builder,
+                    &layer.floats(Part::Up, 0, experts),
+                    [experts, dim, hidden],
+                )?;
+                let down = constant(
+                    builder,
+                    &layer.floats(Part::Down, 0, experts),
+                    [experts, hidden, dim],
+                )?;
                 let all = builder.reshape(x, dims(&[tokens, 1, dim]))?;
                 let all = builder.expand(all, dims(&[tokens, k, dim]))?;
                 let all = builder.reshape(all, dims(&[experts, rows / experts, dim]))?;
@@ -1471,7 +1522,8 @@ pub const IDEAL: &str = "graph-ideal";
 
 /// Builds one graph strategy by name; `bucket` only matters to the split strategy.
 ///
-/// `graph-binned-matmul:N` sets the bin width, which is [`default_bin`] otherwise.
+/// `graph-binned-matmul:N` sets the bin width, which is [`default_bin`] otherwise, and
+/// `graph-dense-conv:N` the padded hidden size.
 pub fn build<'context>(
     name: &str,
     context: &mut MLContext<'context>,
@@ -1481,13 +1533,18 @@ pub fn build<'context>(
     bucket: usize,
 ) -> Result<Box<dyn Strategy + 'context>> {
     let (name, width) = match name.split_once(':') {
-        Some((name @ "graph-binned-matmul", width)) => (name, Some(width.parse()?)),
+        Some((name @ ("graph-binned-matmul" | "graph-dense-conv"), width)) => {
+            (name, Some(width.parse()?))
+        }
         _ => (name, None),
     };
     Ok(match name {
         "graph-dense-all" => Box::new(DenseAll::new(context, precision, layer, tokens)?),
         IDEAL => Box::new(Ideal::new(context, precision, layer, tokens)?),
-        "graph-dense-conv" => Box::new(DenseConv::new(context, precision, layer, tokens)?),
+        "graph-dense-conv" => {
+            let hidden = width.unwrap_or(layer.hidden);
+            Box::new(DenseConv::new(context, precision, layer, tokens, hidden)?)
+        }
         "graph-gather-matmul" => Box::new(GatherMatmul::new(context, precision, layer, tokens)?),
         "graph-binned-matmul" => {
             let bin = width.unwrap_or_else(|| default_bin(tokens, layer.k, layer.experts));

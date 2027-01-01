@@ -62,7 +62,7 @@ mod kernels;
 #[path = "../moe_routed_layer/model.rs"]
 mod model;
 
-use device::Usage;
+use device::{FileMap, Usage};
 use graphs::{DenseConv, Meter, Part, Precision, Strategy, Target};
 use model::{MoeLayer, RouterNorm, Routing, silu};
 
@@ -311,64 +311,6 @@ fn int_tensor(archive: &SafeTensors, name: &str) -> Result<(Vec<usize>, Vec<i32>
         .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         .collect();
     Ok((view.shape().to_vec(), values))
-}
-
-/// Read-only mapping of a file: pages load on first touch and stay clean, so the system
-/// can drop them without writing anything back.
-struct FileMap {
-    #[cfg(unix)]
-    pointer: *mut libc::c_void,
-    #[cfg(unix)]
-    len: usize,
-    #[cfg(not(unix))]
-    bytes: Vec<u8>,
-}
-
-impl FileMap {
-    #[cfg(unix)]
-    fn open(path: &Path) -> Result<Self> {
-        use std::os::fd::AsRawFd;
-        let file = std::fs::File::open(path).with_context(|| format!("{}", path.display()))?;
-        let len = file.metadata()?.len() as usize;
-        // SAFETY: a private read-only mapping of a file that stays open for the call.
-        let pointer = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ,
-                libc::MAP_PRIVATE,
-                file.as_raw_fd(),
-                0,
-            )
-        };
-        ensure!(pointer != libc::MAP_FAILED, "mapping {}", path.display());
-        Ok(Self { pointer, len })
-    }
-
-    #[cfg(not(unix))]
-    fn open(path: &Path) -> Result<Self> {
-        Ok(Self {
-            bytes: std::fs::read(path)?,
-        })
-    }
-
-    fn bytes(&self) -> &[u8] {
-        #[cfg(unix)]
-        // SAFETY: the mapping is `len` readable bytes until `drop`.
-        unsafe {
-            std::slice::from_raw_parts(self.pointer.cast(), self.len)
-        }
-        #[cfg(not(unix))]
-        &self.bytes
-    }
-}
-
-#[cfg(unix)]
-impl Drop for FileMap {
-    fn drop(&mut self) {
-        // SAFETY: unmaps exactly what `open` mapped.
-        unsafe { libc::munmap(self.pointer, self.len) };
-    }
 }
 
 /// Process memory at one point of the run.
@@ -747,6 +689,7 @@ fn moe_layer_from_linear(
         gate: vec![0.0; experts * dim * hidden],
         up: vec![0.0; experts * dim * hidden],
         down: vec![0.0; experts * hidden * dim],
+        stored: None,
     };
     for e in 0..experts {
         for d in 0..dim {
@@ -1155,6 +1098,7 @@ fn mapped_graph(
         gate: Vec::new(),
         up: Vec::new(),
         down: Vec::new(),
+        stored: None,
     };
     // Rows of the parts within an expert: `input` holds the gate rows, then the up rows.
     let rows = |part: Part, first: usize, count: usize| {
@@ -2243,6 +2187,7 @@ mod tests {
             gate: vec![0.0; 6],
             up: vec![0.0; 6],
             down: vec![0.0; 6],
+            stored: None,
         });
         let x = [1.0f32, 0.0, 0.0, 1.0];
         let run = |ids: Vec<i32>| MoeRun {

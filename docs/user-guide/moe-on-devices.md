@@ -7,7 +7,7 @@ NVIDIA RTX GPU, and what to compare. What the examples do and what their counter
 Two questions are separate, and each has its own run:
 
 - Is routing on this backend correct, and which graph form is cheapest? `moe_routed_layer`
-  answers it on a synthetic layer, without a checkpoint.
+  answers it on a synthetic layer, without a checkpoint, or on one layer of a published model.
 - Does a published model produce the right tokens, in how much memory? `moe_granite` answers
   it with `ibm-granite/granite-3.1-1b-a400m-instruct`.
 
@@ -73,6 +73,36 @@ The whole decoder on the Neural Engine, from the 8-bit weights:
 ```bash
 make benchmark-moe-granite MOE_BACKEND=coreml MOE_GRANITE_DIR=target/moe-granite/device MOE_ARGS="--weights mapped --device npu --precision w8 --route native --surfaces --replay none --generate graph-decoder --json target/granite-mac-decoder.json"
 ```
+
+### A layer of a published model
+
+Synthetic weights hide errors that trained ones show, and a model that is too large for a device can
+still be tested there one layer at a time. `scripts/moe_layer_from_checkpoint.py` (NumPy) writes a
+layer with 8-bit weights, an input that the layers before it computed, and the results to expect:
+
+```bash
+python3 scripts/moe_layer_from_checkpoint.py --config OLMoE-1B-7B-0924/config.json \
+  --tensors OLMoE-1B-7B-0924/model-00001-of-00003.safetensors --out target/moe-olmoe/layer.safetensors
+make benchmark-moe MOE_BACKEND=coreml MOE_ARGS="--layer target/moe-olmoe/layer.safetensors --device npu --precision w8 --route export --tokens 16 --strategies graph-dense-conv,graph-dense-conv:1040"
+```
+
+It knows `allenai/OLMoE-1B-7B-0924`; another model needs its router, expert and decoder layer
+described in the script. Errors count relative to the largest output of the layer. On a phone, package
+the directory of the layer file with `--data` and pass `--layer model/layer.safetensors`.
+
+2027-01-01, M4 Max, macOS 27.3.1 in Low Power Mode, first layer of OLMoE (64 experts of 2048 x 1024,
+k = 8), `w8`, p50 of two processes:
+
+| Request | Strategy | 1 token | 16 tokens | Largest relative error |
+|---|---|---|---|---|
+| NPU | `graph-dense-conv` | 22.7 / 18.3 ms | 18.8 / 18.8 ms | 7.2e-4 |
+| | `graph-dense-conv:1040` | 4.2 / 4.2 ms | 5.0 / 5.0 ms | 7.2e-4 |
+| GPU | `graph-gather-matmul` | 1.8 / 1.6 ms | 31.9 / 13.5 ms | 4.1e-4 |
+| | `graph-dense-all` | 2.7 / 2.7 ms | 3.5 / 3.6 ms | 4.1e-4 |
+
+The Neural Engine of the M4 Max reads the filters of some expert sizes, 2048 x 1024 and 2560 x 1088
+among them, several times slower than those of their neighbours. Zeros that widen the hidden vector
+from 1024 to 1040 avoid it and do not change the result.
 
 ### Reference: the Granite model on a MacBook Pro M4 Max
 

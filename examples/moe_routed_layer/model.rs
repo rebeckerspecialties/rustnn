@@ -12,7 +12,16 @@
 //!
 //! The reference evaluates exactly that, one token and one selected expert at a time.
 
-use anyhow::{Result, ensure};
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::ops::Range;
+use std::path::Path;
+use std::rc::Rc;
+
+use anyhow::{Context, Result, bail, ensure};
+use safetensors::{Dtype, SafeTensors};
+
+use super::device::FileMap;
 
 /// How routing weights are derived from router scores.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +53,53 @@ impl RouterNorm {
     }
 }
 
+/// One of the three matrices of every expert.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    Gate,
+    Up,
+    Down,
+}
+
+impl Part {
+    /// `[inputs, outputs]` of one expert's matrix.
+    pub fn shape(self, layer: &MoeLayer) -> [usize; 2] {
+        match self {
+            Self::Gate | Self::Up => [layer.dim, layer.hidden],
+            Self::Down => [layer.hidden, layer.dim],
+        }
+    }
+}
+
+/// Expert weights as `scale * int8` in a mapped file, so that a phone holds neither their float32
+/// values nor a second copy of the bytes. Every matrix is stored by output: `[experts, outputs,
+/// inputs]` with a scale per output.
+#[derive(Debug)]
+pub struct StoredExperts {
+    file: FileMap,
+    /// Position of the bytes and the scales, in the order of [`Part`].
+    parts: [(Range<usize>, Vec<f32>); 3],
+}
+
+impl StoredExperts {
+    /// The rows of `count` experts from `first`, with the scale of each row.
+    pub fn rows(
+        &self,
+        layer: &MoeLayer,
+        part: Part,
+        first: usize,
+        count: usize,
+    ) -> (&[i8], &[f32]) {
+        let [inputs, outputs] = part.shape(layer);
+        let (bytes, scales) = &self.parts[part as usize];
+        let block = inputs * outputs;
+        let bytes = &self.file.bytes()[bytes.clone()][first * block..][..count * block];
+        // SAFETY: `i8` has the size, the alignment and the valid values of `u8`.
+        let rows = unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast(), bytes.len()) };
+        (rows, &scales[first * outputs..][..count * outputs])
+    }
+}
+
 /// Weights of one routed expert layer, row-major.
 #[derive(Clone, Debug)]
 pub struct MoeLayer {
@@ -60,6 +116,9 @@ pub struct MoeLayer {
     pub up: Vec<f32>,
     /// `[experts, hidden, dim]`.
     pub down: Vec<f32>,
+    /// The weights of a layer read from a file. `gate`, `up` and `down` are then empty until
+    /// [`Self::load_floats`].
+    pub stored: Option<Rc<StoredExperts>>,
 }
 
 /// Routing decision for a batch of tokens, `[tokens, k]` each.
@@ -128,6 +187,8 @@ pub enum FixtureKind {
     Skew,
     /// A dense random router: no designed margin, the measured margin is reported.
     Random,
+    /// A layer of a published model with an input that the model computed.
+    Model,
 }
 
 impl FixtureKind {
@@ -137,6 +198,7 @@ impl FixtureKind {
             Self::Ties => "ties",
             Self::Skew => "skew",
             Self::Random => "random",
+            Self::Model => "model",
         }
     }
 }
@@ -147,6 +209,18 @@ pub struct Fixture {
     pub kind: FixtureKind,
     pub layer: MoeLayer,
     pub x: Vec<f32>,
+    /// What another implementation computed for `x`, with the same rounded weights.
+    pub expected: Option<Expected>,
+}
+
+/// Results that came with a layer file.
+#[derive(Clone, Debug)]
+pub struct Expected {
+    pub routing: Routing,
+    /// `[tokens, dim]`.
+    pub y: Vec<f32>,
+    /// The output before the weights were rounded to 8 bits.
+    pub y_unrounded: Vec<f32>,
 }
 
 /// Shape parameters of a fixture.
@@ -236,8 +310,117 @@ impl Fixture {
                 gate,
                 up,
                 down,
+                stored: None,
             },
             x,
+            expected: None,
+        })
+    }
+
+    /// Reads a layer file of `scripts/moe_layer_from_checkpoint.py`: the router, the expert
+    /// weights as 8-bit rows, an input and the results another implementation computed for it.
+    pub fn open(path: &Path) -> Result<Self> {
+        let file = FileMap::open(path)?;
+        let (header, metadata) = SafeTensors::read_metadata(file.bytes())?;
+        let values: &HashMap<String, String> =
+            metadata.metadata().as_ref().context("no metadata")?;
+        let text = |key: &str| values.get(key).with_context(|| format!("metadata {key}"));
+        let number = |key: &str| -> Result<usize> { Ok(text(key)?.parse()?) };
+        let (experts, k, dim, hidden) = (
+            number("experts")?,
+            number("k")?,
+            number("dim")?,
+            number("hidden")?,
+        );
+        ensure!(k >= 1 && k <= experts, "k must be in [1, experts]");
+        // Offsets in the header count from its end.
+        let data = 8 + header;
+        let find = |name: &str, dtype: Dtype, shape: &[usize]| -> Result<Range<usize>> {
+            let info = metadata
+                .info(name)
+                .with_context(|| format!("tensor {name}"))?;
+            if info.dtype != dtype || info.shape != shape {
+                bail!("{name}: {:?} {:?}", info.dtype, info.shape);
+            }
+            let (from, to) = info.data_offsets;
+            Ok(data + from..data + to)
+        };
+        let words = |name: &str, dtype, shape: &[usize]| -> Result<Vec<[u8; 4]>> {
+            let bytes = &file.bytes()[find(name, dtype, shape)?];
+            Ok(bytes
+                .chunks_exact(4)
+                .map(|b| [b[0], b[1], b[2], b[3]])
+                .collect())
+        };
+        let floats = |name: &str, shape: &[usize]| -> Result<Vec<f32>> {
+            let words = words(name, Dtype::F32, shape)?;
+            Ok(words.into_iter().map(f32::from_le_bytes).collect())
+        };
+        let tokens = metadata.info("x").context("tensor x")?.shape[0];
+        let part = |name: &str, outputs: usize, inputs: usize| -> Result<_> {
+            Ok((
+                find(name, Dtype::I8, &[experts, outputs, inputs])?,
+                floats(&format!("{name}.row_scale"), &[experts, outputs])?,
+            ))
+        };
+        let parts = [
+            part("gate", hidden, dim)?,
+            part("up", hidden, dim)?,
+            part("down", dim, hidden)?,
+        ];
+        let router = floats("router", &[dim, experts])?;
+        let x = floats("x", &[tokens, dim])?;
+        let ids = words("ids", Dtype::I32, &[tokens, k])?;
+        let expected = Expected {
+            routing: Routing {
+                k,
+                ids: ids.into_iter().map(i32::from_le_bytes).collect(),
+                weights: floats("weights", &[tokens, k])?,
+            },
+            y: floats("y", &[tokens, dim])?,
+            y_unrounded: floats("y_unrounded", &[tokens, dim])?,
+        };
+        let norm = RouterNorm::parse(text("norm")?)?;
+        Ok(Self {
+            kind: FixtureKind::Model,
+            layer: MoeLayer {
+                dim,
+                hidden,
+                experts,
+                k,
+                norm,
+                router,
+                gate: Vec::new(),
+                up: Vec::new(),
+                down: Vec::new(),
+                stored: Some(Rc::new(StoredExperts { file, parts })),
+            },
+            x,
+            expected: Some(expected),
+        })
+    }
+
+    /// The first `tokens` rows of the input and of the results that came with it.
+    pub fn first(&self, tokens: usize) -> Result<Self> {
+        let (dim, k) = (self.layer.dim, self.layer.k);
+        ensure!(
+            tokens * dim <= self.x.len(),
+            "the layer file has {} tokens",
+            self.x.len() / dim
+        );
+        Ok(Self {
+            kind: self.kind,
+            layer: self.layer.clone(),
+            x: self.x[..tokens * dim].to_vec(),
+            expected: self.expected.as_ref().map(|all| Expected {
+                routing: Routing {
+                    k,
+                    ids: all.routing.ids[..tokens * k].to_vec(),
+                    weights: all.routing.weights[..tokens * k].to_vec(),
+                },
+                y: all.y[..tokens * dim].to_vec(),
+                y_unrounded: all.y_unrounded[..tokens * dim].to_vec(),
+            }),
         })
     }
 }
@@ -349,12 +532,44 @@ impl MoeLayer {
             .min_by(f32::total_cmp)
     }
 
+    /// Float32 values of one matrix of `count` experts from `first`, `[count, inputs, outputs]`.
+    pub fn floats(&self, part: Part, first: usize, count: usize) -> Cow<'_, [f32]> {
+        let [inputs, outputs] = part.shape(self);
+        let values = match part {
+            Part::Gate => &self.gate,
+            Part::Up => &self.up,
+            Part::Down => &self.down,
+        };
+        let block = inputs * outputs;
+        match &self.stored {
+            Some(stored) if values.is_empty() => {
+                let (rows, scales) = stored.rows(self, part, first, count);
+                let mut values = vec![0.0; count * block];
+                for (at, (row, scale)) in rows.chunks_exact(inputs).zip(scales).enumerate() {
+                    let (expert, output) = (at / outputs, at % outputs);
+                    for (input, &value) in row.iter().enumerate() {
+                        values[expert * block + input * outputs + output] =
+                            f32::from(value) * scale;
+                    }
+                }
+                Cow::Owned(values)
+            }
+            _ => Cow::Borrowed(&values[first * block..][..count * block]),
+        }
+    }
+
+    /// Fills `gate`, `up` and `down` of a layer read from a file.
+    pub fn load_floats(&mut self) {
+        let [gate, up, down] = [Part::Gate, Part::Up, Part::Down]
+            .map(|p| self.floats(p, 0, self.experts).into_owned());
+        (self.gate, self.up, self.down) = (gate, up, down);
+    }
+
     /// One expert applied to one token; `out` is overwritten.
     pub fn expert(&self, expert: usize, token: &[f32], out: &mut [f32]) {
         let (dim, hidden) = (self.dim, self.hidden);
-        let gate = &self.gate[expert * dim * hidden..(expert + 1) * dim * hidden];
-        let up = &self.up[expert * dim * hidden..(expert + 1) * dim * hidden];
-        let down = &self.down[expert * hidden * dim..(expert + 1) * hidden * dim];
+        let [gate, up, down] =
+            [Part::Gate, Part::Up, Part::Down].map(|p| self.floats(p, expert, 1));
         let mut gated = vec![0.0f32; hidden];
         let mut raised = vec![0.0f32; hidden];
         for (d, &v) in token.iter().enumerate() {
