@@ -38,7 +38,7 @@ use std::ffi::OsString;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
@@ -134,6 +134,10 @@ struct Args {
     /// report each round: speed once the device is warm, or beside other work.
     #[arg(long, default_value_t = 0.0)]
     sustain: f64,
+    /// Milliseconds between the tokens of `--sustain`, for an answer no faster than it is read. The
+    /// device rests for what a token leaves of them; 0 generates as fast as it can.
+    #[arg(long, default_value_t = 0.0)]
+    pace: f64,
     /// Before generating with `graph-decoder`, run each of its graphs on the kernel's activations
     /// for the first prompt tokens and report the error of what its layers add.
     #[arg(long)]
@@ -1545,12 +1549,19 @@ struct Turn {
     kv_cache_bytes: usize,
 }
 
+/// The rest after `done` tokens in `elapsed`, for one token every `pace` milliseconds.
+fn rest(pace: f64, done: usize, elapsed: Duration) -> Duration {
+    Duration::from_secs_f64(pace.max(0.0) * done as f64 / 1e3).saturating_sub(elapsed)
+}
+
 /// One more generation of the first answer, with `--sustain`.
 #[derive(Serialize, Debug, Clone)]
 struct Round {
     /// Start, from the end of the conversation.
     seconds: f64,
     ms_per_token: f64,
+    /// Without the rests of `--pace`.
+    busy_ms_per_token: f64,
     /// Processor time and energy.
     per_token: Value,
     /// The answer was the one of the conversation.
@@ -1876,15 +1887,20 @@ fn generate(
         let (seconds, before, start) = (sustain.elapsed(), Usage::now(), Instant::now());
         let mut token = answer[0];
         let mut same = true;
-        for expected in &answer[1..] {
+        let mut busy = Duration::ZERO;
+        for (step, expected) in answer[1..].iter().enumerate() {
+            let begin = Instant::now();
             let logits = decoder.forward(args, runner, strategy, &[token], None, &mut decode)?;
             token = argmax(&logits) as i32;
             same &= token == *expected;
+            busy += begin.elapsed();
+            std::thread::sleep(rest(args.pace, step + 1, start.elapsed()));
         }
         let steps = answer.len().saturating_sub(1).max(1);
         rounds.push(Round {
             seconds: seconds.as_secs_f64(),
             ms_per_token: start.elapsed().as_secs_f64() * 1e3 / steps as f64,
+            busy_ms_per_token: busy.as_secs_f64() * 1e3 / steps as f64,
             per_token: Usage::now().per_step(&before, steps),
             same_tokens: same,
         });
@@ -2143,6 +2159,15 @@ mod tests {
             assert!(decoder_precision(DECODER, requested).is_err());
             assert_eq!(decoder_precision(KERNEL, requested).unwrap(), None);
         }
+    }
+
+    #[test]
+    fn a_paced_answer_rests_only_for_the_time_it_is_ahead() {
+        let ms = Duration::from_millis;
+        assert_eq!(rest(150.0, 1, ms(60)), ms(90));
+        assert_eq!(rest(150.0, 2, ms(210)), ms(90));
+        assert_eq!(rest(150.0, 2, ms(400)), Duration::ZERO);
+        assert_eq!(rest(0.0, 5, ms(1)), Duration::ZERO);
     }
 
     #[test]

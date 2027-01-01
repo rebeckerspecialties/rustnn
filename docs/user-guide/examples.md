@@ -247,7 +247,8 @@ operators are those the Neural Engine runs: 1x1 convolutions on 8-bit weights, a
 compares every pair of scores, because Core ML runs `topK` on the CPU. Every expert is evaluated for
 every token. A pass takes up to `--graph-tokens` tokens (8), which costs the same as one token
 there. `--compare` checks every graph against the kernel, `--plan` reports where Core ML places the
-first one, and `--sustain SECONDS` keeps generating to show the speed of a warm device. `graph-dense-conv`
+first one, and `--sustain SECONDS` keeps generating to show the speed of a warm device, with
+`--pace MILLISECONDS` at one token per interval instead of as fast as it can. `graph-dense-conv`
 on mapped 8-bit weights runs only the MoE blocks that way and leaves attention to the host.
 
 Router logits of a real model come close to ties at the selection edge, and the draft leaves
