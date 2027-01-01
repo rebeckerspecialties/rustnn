@@ -3,8 +3,8 @@
 //! `MLModel.compileModel` is the slow step of a CoreML build on small devices (tens of seconds
 //! for a language model on an A12 or A13). With `CoremlOptions::compiled_bundle_cache` set,
 //! the `.mlmodelc` it produces is copied into `<dir>/<key>/bundle.mlmodelc` next to a
-//! `manifest.json`, and the next build of the same graph loads that bundle with
-//! `MLModel(contentsOf:configuration:)` instead of compiling. Under the Rust export compile
+//! `manifest.json` and loaded from there, and the next build of the same graph loads that
+//! bundle with `MLModel(contentsOf:configuration:)` instead of compiling. Under the Rust export compile
 //! route the bundle kept is the exported one, under its own key. The directory entries come from
 //! [`crate::backends::coreml_bundle_cache::BundleCacheEntry`]; this module computes the key,
 //! loads a hit and publishes a miss.
@@ -25,7 +25,8 @@ use super::load::{
 use super::{
     CompiledCoremlModel, CoremlModelBacking, CoremlWeightStorage, LoadTrace, ReleaseOnDrop,
     compile_model, copy_dir_recursively, has_single_program_output_scope, model_aliases,
-    nsurl_from_path, rustnn_coreml_load, shim_error_to_string,
+    nsurl_from_path, prepare_compiled_model_with_weights, prepare_exported_model,
+    rustnn_coreml_load, shim_error_to_string,
 };
 use crate::backend_selection::DeviceType;
 use crate::backends::coreml_bundle_cache::{BundleCacheEntry, BundleManifest};
@@ -231,10 +232,15 @@ fn sysctl_string(name: &std::ffi::CStr) -> Option<String> {
 ///
 /// Without a request, or for an in-memory load (which produces no bundle), this is
 /// `compile_model` and the diagnostics report [`CacheOutcome::Disabled`]. Otherwise a
-/// complete entry for the key is loaded (`Hit`); a missing or partial entry is compiled as
-/// usual and its bundle published (`Miss`); an entry that cannot be read, fails to load or
-/// belongs to another key is removed and rebuilt once, and a failed publish is reported, in
-/// both cases as `Error` with the model compiled as without the cache.
+/// complete entry for the key is loaded (`Hit`); for a missing or partial entry the program is
+/// compiled, its bundle published and the model loaded from the entry (`Miss`); an entry that
+/// cannot be read, fails to load or belongs to another key is removed and rebuilt once
+/// (`Error`). When the new bundle cannot be published or loaded, the model is compiled as
+/// without the cache (`Error`).
+///
+/// Core ML prepares a bundle for the neural engine once per path, which takes over a minute
+/// for a language model on an iPhone 12. Loading a new bundle from its entry rather than from
+/// where the compiler wrote it leaves the entry prepared for the next process.
 ///
 /// The compile route names the key (`ResolvedCompileRoute::cached_route`): `native` for
 /// Apple's compiler and `rust-export` for the exporter-only route, whose hits report
@@ -323,37 +329,76 @@ pub(crate) fn compile_model_cached(
             entry.dir().display()
         );
     }
+    match publish_bundle(&entry, &inputs, &model_bytes, weights_data.as_ref(), route) {
+        Ok(()) => {
+            let weights = weights_data.as_ref();
+            match load_entry(&entry, &inputs, &model_bytes, weights, device_type, route) {
+                Ok(mut model) => {
+                    model.diagnostics.cache = outcome;
+                    return Ok(model);
+                }
+                Err(error) => {
+                    log::warn!(
+                        "new CoreML bundle {} does not load: {error}",
+                        entry.dir().display()
+                    );
+                    if let Err(remove_error) = entry.remove() {
+                        log::warn!(
+                            "could not remove cached CoreML bundle {}: {remove_error}",
+                            entry.dir().display()
+                        );
+                    }
+                    outcome = CacheOutcome::Error(format!("the new bundle does not load: {error}"));
+                }
+            }
+        }
+        Err(error) => {
+            log::warn!(
+                "could not publish CoreML compiled bundle to {}: {error}",
+                entry.dir().display()
+            );
+            outcome = CacheOutcome::Error(format!("publish failed: {error}"));
+        }
+    }
     // After a failed load the model that borrowed the weights is gone, so the Arc is unique.
     let weights_data = weights_data.map(|weights| {
         Arc::try_unwrap(weights).unwrap_or_else(|shared| shared.as_slice().to_vec())
     });
     let mut model = compile(model_bytes, weights_data)?;
-    match &model.backing {
-        CoremlModelBacking::OnDisk { .. } if model.diagnostics.route != route => {
-            outcome = CacheOutcome::Error(format!(
-                "the bundle came from the {:?} fallback and is not kept under the \
-                 {route_name} key",
-                model.diagnostics.route
-            ));
-        }
-        CoremlModelBacking::OnDisk { compiled_dir, .. } => {
-            let published = entry.publish(inputs.manifest(), |staged| {
-                copy_dir_recursively(compiled_dir, staged)
-            });
-            if let Err(error) = published {
-                log::warn!(
-                    "could not publish CoreML compiled bundle to {}: {error}",
-                    entry.dir().display()
-                );
-                outcome = CacheOutcome::Error(format!("publish failed: {error}"));
-            }
-        }
-        _ => {
-            outcome = CacheOutcome::Error("compiled model has no on-disk bundle".into());
-        }
+    if model.diagnostics.route != route {
+        outcome = CacheOutcome::Error(format!(
+            "the bundle came from the {:?} fallback and is not kept under the {route_name} key",
+            model.diagnostics.route
+        ));
     }
     model.diagnostics.cache = outcome;
     Ok(model)
+}
+
+/// Compile the program on `route` and publish the bundle as `entry`.
+fn publish_bundle(
+    entry: &BundleCacheEntry,
+    inputs: &CacheKeyInputs,
+    model_bytes: &[u8],
+    weights_data: Option<&Arc<Vec<u8>>>,
+    route: CoremlLoadRoute,
+) -> Result<(), GraphError> {
+    let weights = weights_data.map(|bytes| bytes.as_slice());
+    let compiled_dir = autoreleasepool(|_| unsafe {
+        let (compiled_url, compiled_dir, _source) = match route {
+            CoremlLoadRoute::RustExport => prepare_exported_model(model_bytes, weights)?,
+            _ => prepare_compiled_model_with_weights(model_bytes, weights, None)?,
+        };
+        drop(ReleaseOnDrop(compiled_url));
+        Ok::<_, GraphError>(compiled_dir)
+    })?;
+    let published = entry.publish(inputs.manifest(), |staged| {
+        copy_dir_recursively(&compiled_dir, staged)
+    });
+    let _ = std::fs::remove_dir_all(&compiled_dir);
+    published.map_err(|error| GraphError::CoremlRuntimeFailed {
+        reason: error.to_string(),
+    })
 }
 
 /// Load the bundle of a complete entry after checking that its manifest was written for the
@@ -678,6 +723,60 @@ mod tests {
         keys.sort();
         keys.dedup();
         assert_eq!(keys.len(), variants.len() + 1, "all variants are distinct");
+    }
+
+    /// A model loaded from the compiler's directory would leave the entry without the neural
+    /// engine preparation that Core ML keeps per path, and the next process would repeat it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_new_bundle_is_loaded_from_its_entry() {
+        use crate::converters::{CoremlMlProgramConverter, GraphConverter};
+        use crate::graph::{DataType, Dimension, GraphInfo, Operand};
+        use crate::graph::{OperandDescriptor, OperandKind};
+        use crate::mlcontextoptions::CoremlCompileRoute;
+
+        let operand = |name: &str, kind| Operand {
+            name: Some(name.into()),
+            kind,
+            descriptor: OperandDescriptor {
+                data_type: DataType::Float32,
+                shape: vec![Dimension::Static(3)],
+                pending_permutation: vec![],
+            },
+        };
+        let graph = GraphInfo {
+            operands: vec![
+                operand("input", OperandKind::Input),
+                operand("result", OperandKind::Output),
+            ],
+            input_operands: vec![0],
+            output_operands: vec![1],
+            operations: vec![crate::operators::Operation::Relu {
+                input: 0,
+                options: None,
+                outputs: vec![1],
+            }],
+            ..Default::default()
+        };
+        let cache = tempfile::tempdir().unwrap();
+        for expected in [CacheOutcome::Miss, CacheOutcome::Hit] {
+            let converted = CoremlMlProgramConverter.convert(&graph).unwrap();
+            let model = compile_model_cached(
+                converted.data,
+                converted.weights_data,
+                DeviceType::Cpu,
+                false,
+                false,
+                CoremlCompileRoute::Native,
+                Some(request(cache.path(), "native").0),
+            )
+            .unwrap();
+            assert_eq!(model.diagnostics.cache, expected);
+            assert!(
+                matches!(model.backing, CoremlModelBacking::Persistent),
+                "{expected:?}"
+            );
+        }
     }
 
     #[test]

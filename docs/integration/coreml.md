@@ -169,7 +169,18 @@ own. On iOS and watchOS use a path under `Library/Caches`, which is what App Sto
 expects for purgeable data.
 
 What is cached is rustnn's compile step. Core ML's own per-device specialization of a loaded
-model (the MLE5 program library) is cached by the OS separately and is not controlled here.
+model (the MLE5 program library) is cached by the OS separately, per path of the bundle. A new
+bundle is therefore published first and loaded from its entry, so that the specialization of
+the first launch serves the next one. Loaded from the compiler's directory, a 1.3 GB language
+model was specialized for the Neural Engine of an iPhone 12 twice, and its four graphs were ready
+after 102 s on the first launch, 78 s on the second and 8 s on the third. Loaded from the entries,
+the same model in eight graphs is ready after 78 s on the first launch and 7 s on the second. A new
+install of the app starts over.
+
+The specialization needs free storage of about the size of the weights. On an iPhone 12 whose
+storage was full, Core ML reported no error and ran the same graphs on the CPU, with a footprint
+of up to 2 GB, until the system ended the app. Check the free space before loading a large model,
+and [the compute plan](#selection-and-devices) or the memory the Neural Engine holds after it.
 
 | Path | Content |
 |---|---|
