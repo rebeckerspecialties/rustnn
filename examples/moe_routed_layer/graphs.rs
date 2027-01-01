@@ -797,6 +797,24 @@ fn dense_filter(
     precision.weight(builder, &shape, &[shape[0], 1, 1, 1], &filter)
 }
 
+/// `x / (1 + exp(-x))`, which is `x * sigmoid(x)`.
+///
+/// The Neural Engine approximates `sigmoid` coarsely: an M4 Max returns values up to 0.03 off near
+/// 0.5, which put the output of a trained layer 2% off. It computes `exp` and the division to
+/// float16 accuracy. Where `exp` overflows float16, below -11, the quotient is 0 and the exact
+/// value is above -2e-4.
+pub fn silu_from_exp(
+    builder: &mut MLGraphBuilder,
+    precision: Precision,
+    x: MLOperand,
+) -> Result<MLOperand> {
+    let one = precision.constant(builder, &[1, 1, 1, 1], &[1.0])?;
+    let negative = builder.neg(x)?;
+    let exp = builder.exp(negative)?;
+    let divisor = builder.add(exp, one)?;
+    Ok(builder.div(x, divisor)?)
+}
+
 fn dense_conv_body(
     builder: &mut MLGraphBuilder,
     precision: Precision,
@@ -825,8 +843,7 @@ fn dense_conv_body(
         let up = filter(builder, Part::Up, first, count)?;
         let down = filter(builder, Part::Down, first, count)?;
         let gated = builder.conv2d(columns, gate)?;
-        let sigmoid = builder.sigmoid(gated)?;
-        let silu = builder.mul(gated, sigmoid)?;
+        let silu = silu_from_exp(builder, precision, gated)?;
         let raised = builder.conv2d(columns, up)?;
         let raised = builder.mul(silu, raised)?;
         let per_expert = MLConv2dOptions {

@@ -123,6 +123,10 @@ selected with `RustNNOptions::coreml.float16_precision`:
   and longer builds. Float32 work is not eligible for the Neural Engine, so under a Neural
   Engine request `Exact` gets its values by running that work elsewhere.
 
+The Neural Engine also approximates some functions. On an M4 Max (macOS 27.3.1) its `sigmoid` is up
+to 0.03 off near 0.5, and `x * sigmoid(x)`, written out or as Core ML's `silu`, up to 0.015. A graph
+that needs more can compute `x / (1 + exp(-x))`, which also runs there and was at most 0.001 off.
+
 `docs/development/converters.md` lists the lowering rules for both. The WPT harness selects the
 lowering with `WPT_COREML_FLOAT16=native|exact` and the device with `WPT_COREML_DEVICE`.
 

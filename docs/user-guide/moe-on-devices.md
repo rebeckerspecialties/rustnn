@@ -86,14 +86,18 @@ make benchmark-moe-granite MOE_BACKEND=coreml MOE_GRANITE_DIR=target/moe-granite
 | Core ML graphs, float32, CPU request, `graph-gather-matmul` | equal the reference | 114 to 115 ms | 16.7 GB |
 | Core ML graphs, float16, NPU request, `graph-gather-matmul` | turn 1 equal, turns 2 and 3 differ | 113 to 114 ms | 23.7 GB |
 
-The decoder on the Neural Engine and the CPU kernel, both from 8-bit weights, two processes each. The
-decoder's tokens equal `expected.json` in turns 1 and 2 and for the first 29 of 40 in turn 3:
+The decoder on the Neural Engine and the CPU kernel, both from 8-bit weights, two processes each:
 
 | Run | Per token | Processor time per token | Processor energy per token |
 |---|---|---|---|
 | `graph-decoder`, NPU request, 6 layers per graph | 16.3 to 17.0 ms | 1.2 to 1.6 ms | 4 to 6 mJ |
 | CPU kernel, `--threads 2` | 10.5 to 11.5 ms | 17 to 18.5 ms | 105 to 109 mJ |
 | CPU kernel, 16 threads (the default here) | 13.3 to 14.4 ms | 43 to 50 ms | 175 to 191 mJ |
+
+The decoder's tokens equal `expected.json` in turns 1 and 3. In turn 2 they leave it after 27 of 45 and
+equal the float32 reference to the end. The decoder's times above are from before its experts computed
+`x / (1 + exp(-x))` [in place of `sigmoid`](../integration/coreml.md#float16-precision). In Low Power Mode
+that took a token from 20.0 to 20.3 ms to 20.7 to 21.2 ms.
 
 Every layer of the last row of the first table is within its limits when it is replayed on the traced inputs (relative error
 1.4e-3, no unexplained expert), so its tokens differ through float16 rounding that adds up over the

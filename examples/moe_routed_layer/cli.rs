@@ -885,6 +885,31 @@ mod tests {
         }
     }
 
+    /// Core ML's `sigmoid` put this layer 1% off on the Neural Engine of an M4 Max.
+    #[test]
+    #[cfg(all(
+        target_os = "macos",
+        feature = "coreml-export",
+        feature = "coreml-runtime"
+    ))]
+    fn experts_are_accurate_on_the_neural_engine() {
+        let args = Args::parse_from(
+            "moe_routed_layer --backend coreml --device npu --precision w8 --route export --plan \
+             --dim 512 --hidden 256 --experts 16 --k 4 --scenarios decode --warmup 0 \
+             --iterations 1 --strategies graph-dense-conv"
+                .split_whitespace(),
+        );
+        let report = run(&args).unwrap();
+        let result = strategy(&report, "decode", "graph-dense-conv");
+        if result["plan"]["layer"]["operators"]["conv on ane"].is_null() {
+            eprintln!("skipped: Core ML does not run the experts on a Neural Engine here");
+            return;
+        }
+        let value = |name: &str| result[name].as_f64().unwrap();
+        let error = value("max_abs_error") / value("error_scale");
+        assert!(error < 3e-3, "relative error {error:.1e}");
+    }
+
     #[test]
     fn timing_percentiles_use_sorted_samples() {
         let t = timing(vec![5.0, 1.0, 3.0, 2.0, 4.0]);
