@@ -196,6 +196,10 @@ Rules that hold for every converter:
   - The exact float16 lowering of a graph with float16 operands keeps the literal chain: in
     its Pipeline the compressed constant returned `+0` where the literal chain returns `-0`
     (macOS 27.3, CPU).
+- A cast of a function output to the type it already has is dropped, and its readers read the
+  output. Core ML folds such a cast when it loads a compiled bundle and then returns the output
+  under the name of the cast, so the output was missing (macOS 27.3.1). The indices of a
+  `topK` that are an output and also the indices of a `gather` have this form.
 - WebNN names need not be MIL identifiers, and its input/output namespaces are independent.
   Unsafe or colliding names receive unique physical identifiers. Creator-defined
   `rustnn.webnn.input_aliases` and `rustnn.webnn.output_aliases` JSON mappings preserve

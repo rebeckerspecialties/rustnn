@@ -8,7 +8,7 @@ use rustnn::graph::{
 };
 use rustnn::mlcontext::{
     Backend, MLContext, MLContextOptions, MLGraphBuilder, MLNamedOperands, MLNamedTensors,
-    MLOperandDescriptor, MLPowerPreference, MLTensorDescriptor,
+    MLOperandDescriptor, MLPowerPreference, MLTensorDescriptor, RustNNOptions,
 };
 use rustnn::operator_enums::MLOperandDataType;
 use rustnn::operators::Operation;
@@ -843,4 +843,58 @@ fn export_output_namespace_models_when_requested() {
         serde_json::to_vec_pretty(&json!({"cases":cases})).unwrap(),
     )
     .unwrap();
+}
+
+/// `gather` casts its indices to int32. For `topK` indices that are int32 already, and an output
+/// as well, a compiled bundle returned them under the name of the cast, and the output was missing.
+#[test]
+fn selected_indices_are_returned_when_they_also_select() {
+    let bundles = tempfile::tempdir().unwrap();
+    for from_bundle in [false, true] {
+        let mut options = RustNNOptions::default();
+        options.coreml.compiled_bundle_cache = from_bundle.then(|| bundles.path().to_path_buf());
+        let mut context = MLContext::create(
+            &MLContextOptions::new(MLPowerPreference::Default, false)
+                .with_rustnn_backend_hint(Backend::Coreml)
+                .with_rustnn_options(options),
+        )
+        .unwrap();
+        let descriptor = MLOperandDescriptor::new(MLOperandDataType::Float32, vec![4]);
+        let mut builder = MLGraphBuilder::new(&mut context).unwrap();
+        let scores = builder.input("scores", &descriptor).unwrap();
+        let table = builder
+            .constant_from_slice(&descriptor, &[10.0f32, 20.0, 30.0, 40.0])
+            .unwrap();
+        let selected = builder.top_k(scores, 2).unwrap();
+        let rows = builder.gather(table, selected[1]).unwrap();
+        let mut graph = builder
+            .build(&MLNamedOperands::from([
+                ("indices", selected[1]),
+                ("rows", rows),
+            ]))
+            .unwrap();
+        let mut tensor = |data_type, count| {
+            let descriptor = MLTensorDescriptor::new(data_type, vec![count]);
+            context
+                .create_tensor(&descriptor.to_readable().to_writable())
+                .unwrap()
+        };
+        let input = tensor(MLOperandDataType::Float32, 4);
+        let indices = tensor(MLOperandDataType::Int32, 2);
+        let rows = tensor(MLOperandDataType::Float32, 2);
+        context
+            .write_tensor(&input, &[0.5f32, 3.0, -1.0, 2.0])
+            .unwrap();
+        context
+            .dispatch(
+                &mut graph,
+                &MLNamedTensors::from([("scores", &input)]),
+                &MLNamedTensors::from([("indices", &indices), ("rows", &rows)]),
+            )
+            .unwrap();
+        let (mut ids, mut values) = ([0i32; 2], [0.0f32; 2]);
+        context.read_tensor(&indices, &mut ids).unwrap();
+        context.read_tensor(&rows, &mut values).unwrap();
+        assert_eq!((ids, values), ([1, 3], [20.0, 40.0]), "{from_bundle}");
+    }
 }

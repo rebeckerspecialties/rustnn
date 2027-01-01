@@ -1816,6 +1816,55 @@ impl CoremlMlProgramConverter {
         Ok(Self::create_mil_operation(mil_op_type, inputs, outputs))
     }
 
+    /// Removes casts of a function output to the type it already has; their readers read the
+    /// output instead.
+    ///
+    /// Core ML folds such a cast when it loads a compiled bundle, and the prediction then
+    /// returns the output under the name of the cast (macOS 27.3.1). `topK` indices that are an
+    /// output and also select in a `gather` disappeared this way: `gather` casts its indices.
+    /// A cast that is an output itself stays.
+    fn drop_repeated_casts_of_outputs(block: &mut Block) {
+        use crate::protos::coreml::mil_spec::{argument::binding::Binding, value_type::Type};
+
+        let outputs: std::collections::HashSet<String> = block.outputs.iter().cloned().collect();
+        let mut types: HashMap<String, i32> = HashMap::new();
+        let mut replaced: HashMap<String, String> = HashMap::new();
+        block.operations.retain_mut(|operation| {
+            for argument in operation.inputs.values_mut() {
+                for binding in &mut argument.arguments {
+                    if let Some(Binding::Name(name)) = &mut binding.binding
+                        && let Some(source) = replaced.get(name)
+                    {
+                        name.clone_from(source);
+                    }
+                }
+            }
+            let tensor_type = |value: &NamedValueType| match &value.r#type.as_ref()?.r#type {
+                Some(Type::TensorType(tensor)) => Some(tensor.data_type),
+                _ => None,
+            };
+            if operation.r#type == mil_ops::CAST
+                && let [output] = operation.outputs.as_slice()
+                && !outputs.contains(&output.name)
+                && let Some(Binding::Name(source)) = (operation.inputs.get("x"))
+                    .and_then(|x| x.arguments.first())
+                    .and_then(|binding| binding.binding.as_ref())
+                && outputs.contains(source)
+                && let Some(kept) = types.get(source)
+                && tensor_type(output) == Some(*kept)
+            {
+                replaced.insert(output.name.clone(), source.clone());
+                return false;
+            }
+            for output in &operation.outputs {
+                if let Some(data_type) = tensor_type(output) {
+                    types.insert(output.name.clone(), data_type);
+                }
+            }
+            true
+        });
+    }
+
     fn create_cast_operation(
         input_name: String,
         output_type: NamedValueType,
@@ -12896,6 +12945,7 @@ impl CoremlMlProgramConverter {
         main_function
             .inputs
             .retain(|nv| referenced_names.contains(&nv.name));
+        Self::drop_repeated_casts_of_outputs(&mut main_block);
         let declared_input_names: std::collections::HashSet<String> = main_function
             .inputs
             .iter()
