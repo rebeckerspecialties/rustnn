@@ -11,7 +11,7 @@
 //!   combine by token and routing weight. Scratch is bounded; when the assignments do not
 //!   fit, they are processed in several passes, never dropped or rerouted.
 
-use super::model::{MoeLayer, Routing, silu};
+use super::model::{MoeLayer, Routing};
 
 /// What a kernel run touched.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
@@ -64,7 +64,7 @@ pub fn decode_direct(layer: &MoeLayer, x: &[f32], routing: &Routing) -> (Vec<f32
             let out = &mut y[t * dim..(t + 1) * dim];
             for h in 0..hidden {
                 // The routing weight is folded into the activation: no per-expert output row.
-                let activation = weight * silu(gated[h]) * raised[h];
+                let activation = weight * layer.form.activation.apply(gated[h], raised[h]);
                 let down_row = &down[h * dim..][..dim];
                 for d in 0..dim {
                     out[d] += activation * down_row[d];
@@ -72,6 +72,7 @@ pub fn decode_direct(layer: &MoeLayer, x: &[f32], routing: &Routing) -> (Vec<f32
             }
         }
     }
+    layer.add_shared(x, &mut y);
     let distinct = routing.distinct_experts(layer.experts);
     let counters = KernelCounters {
         experts_executed: distinct,
@@ -190,6 +191,7 @@ pub fn prefill_grouped(
         }
         window_start = window_end;
     }
+    layer.add_shared(x, &mut y);
     (y, counters)
 }
 
@@ -223,7 +225,7 @@ fn grouped_expert(
         }
         let out = &mut produced[n * dim..][..dim];
         for h in 0..hidden {
-            let activation = silu(g[h]) * r[h];
+            let activation = layer.form.activation.apply(g[h], r[h]);
             let down_row = &down[h * dim..][..dim];
             for d in 0..dim {
                 out[d] += activation * down_row[d];

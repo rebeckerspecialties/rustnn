@@ -42,7 +42,7 @@ use rustnn::operator_options::{
 
 use super::kernels::expert_order;
 pub use super::model::Part;
-use super::model::{MoeLayer, RouterNorm, Routing};
+use super::model::{Activation, MoeLayer, RouterNorm, Routing, SharedExpert};
 
 /// Host-boundary traffic of one layer evaluation, counted at the call sites.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
@@ -455,6 +455,31 @@ fn router(
             )?;
             (selected[1], builder.div(selected[0], sum)?)
         }
+        RouterNorm::SigmoidThenTopKRenormalized => {
+            let shares = builder.sigmoid(logits)?;
+            let bias = &layer.form.selection_bias;
+            let scores = if bias.is_empty() {
+                shares
+            } else {
+                let bias = Precision::F32.constant(builder, &[1, layer.experts], bias)?;
+                builder.add(shares, bias)?
+            };
+            let ids = builder.top_k(scores, k)?[1];
+            let along = MLGatherOptions {
+                axis: 1,
+                ..Default::default()
+            };
+            let chosen = builder.gather_elements_with_options(shares, ids, along)?;
+            let sum = builder.reduce_sum_with_options(
+                chosen,
+                MLReduceOptions {
+                    axes: Some(vec![1]),
+                    keep_dimensions: true,
+                    ..Default::default()
+                },
+            )?;
+            (ids, builder.div(chosen, sum)?)
+        }
     };
     Ok(match precision {
         Precision::F16 | Precision::W8 => (ids, builder.cast(weights, MLOperandDataType::Float16)?),
@@ -462,20 +487,101 @@ fn router(
     })
 }
 
-/// `(silu(rows @ gate) * (rows @ up)) @ down` for broadcast-compatible operands.
+/// [`Activation::apply`] of `gated` and `raised`. `sigmoid` multiplies its first operand by the
+/// sigmoid of its second.
+fn activated(
+    builder: &mut MLGraphBuilder,
+    precision: Precision,
+    activation: Activation,
+    [gated, raised]: [MLOperand; 2],
+    sigmoid: impl FnOnce(&mut MLGraphBuilder, MLOperand, MLOperand) -> Result<MLOperand>,
+) -> Result<MLOperand> {
+    let Activation::SituGlu { gate, up } = activation else {
+        let silu = sigmoid(builder, gated, gated)?;
+        return Ok(builder.mul(silu, raised)?);
+    };
+    // bound * tanh(values / bound)
+    let mut bounded = |values: MLOperand, bound: f32| -> Result<MLOperand> {
+        let inverse = precision.constant(builder, &[1], &[1.0 / bound])?;
+        let bound = precision.constant(builder, &[1], &[bound])?;
+        let scaled = builder.mul(values, inverse)?;
+        let tanh = builder.tanh(scaled)?;
+        Ok(builder.mul(tanh, bound)?)
+    };
+    let (bounded_gate, bounded_up) = (bounded(gated, gate)?, bounded(raised, up)?);
+    let opened = sigmoid(builder, bounded_gate, gated)?;
+    Ok(builder.mul(opened, bounded_up)?)
+}
+
+/// `activation(rows @ gate, rows @ up) @ down` for broadcast-compatible operands.
 fn expert_ffn(
     builder: &mut MLGraphBuilder,
+    precision: Precision,
+    activation: Activation,
     rows: MLOperand,
-    gate: MLOperand,
-    up: MLOperand,
-    down: MLOperand,
+    [gate, up, down]: [MLOperand; 3],
 ) -> Result<MLOperand> {
     let gated = builder.matmul(rows, gate)?;
-    let sigmoid = builder.sigmoid(gated)?;
-    let silu = builder.mul(gated, sigmoid)?;
     let raised = builder.matmul(rows, up)?;
-    let hidden = builder.mul(silu, raised)?;
+    let both = [gated, raised];
+    let hidden = activated(builder, precision, activation, both, |builder, by, x| {
+        let sigmoid = builder.sigmoid(x)?;
+        Ok(builder.mul(by, sigmoid)?)
+    })?;
     Ok(builder.matmul(hidden, down)?)
+}
+
+/// `y` plus the output of the layer's shared expert, if it has one.
+fn plus_shared(
+    builder: &mut MLGraphBuilder,
+    precision: Precision,
+    layer: &MoeLayer,
+    x: MLOperand,
+    y: MLOperand,
+) -> Result<MLOperand> {
+    Ok(match shared_output(builder, precision, layer, x)? {
+        Some(out) => builder.add(y, out)?,
+        None => y,
+    })
+}
+
+fn shared_output(
+    builder: &mut MLGraphBuilder,
+    precision: Precision,
+    layer: &MoeLayer,
+    x: MLOperand,
+) -> Result<Option<MLOperand>> {
+    let Some(shared) = &layer.form.shared else {
+        return Ok(None);
+    };
+    let expert = &*shared.expert;
+    let constants = expert_constants(builder, precision, expert)?;
+    let mut matrices = [constants.gate, constants.up, constants.down];
+    for (matrix, part) in matrices.iter_mut().zip([Part::Gate, Part::Up, Part::Down]) {
+        *matrix = builder.reshape(*matrix, dims(&part.shape(expert)))?;
+    }
+    let out = expert_ffn(builder, precision, expert.form.activation, x, matrices)?;
+    Ok(Some(match shared_gate(builder, precision, shared, x)? {
+        Some(share) => builder.mul(out, share)?,
+        None => out,
+    }))
+}
+
+/// `sigmoid(x @ gate)`, `[tokens, 1]`, of a gated shared expert. In float32, as the router.
+fn shared_gate(
+    builder: &mut MLGraphBuilder,
+    precision: Precision,
+    shared: &SharedExpert,
+    x: MLOperand,
+) -> Result<Option<MLOperand>> {
+    if shared.gate.is_empty() {
+        return Ok(None);
+    }
+    let x = builder.cast(x, MLOperandDataType::Float32)?;
+    let gate = Precision::F32.constant(builder, &[shared.gate.len(), 1], &shared.gate)?;
+    let logit = builder.matmul(x, gate)?;
+    let share = builder.sigmoid(logit)?;
+    Ok(Some(builder.cast(share, precision.data_type())?))
 }
 
 struct ExpertConstants {
@@ -645,7 +751,8 @@ impl<'context> DenseAll<'context> {
             |builder, x, ids, weights| {
                 let constants = expert_constants(builder, precision, layer)?;
                 // x [tokens, dim] broadcasts against [experts, dim, hidden] -> [experts, tokens, dim].
-                let all = expert_ffn(builder, x, constants.gate, constants.up, constants.down)?;
+                let matrices = [constants.gate, constants.up, constants.down];
+                let all = expert_ffn(builder, precision, layer.form.activation, x, matrices)?;
                 let per_token = builder.transpose_with_options(
                     all,
                     MLTransposeOptions {
@@ -663,7 +770,8 @@ impl<'context> DenseAll<'context> {
                         ..Default::default()
                     },
                 )?;
-                weighted_sum(builder, selected, weights, tokens, k)
+                let y = weighted_sum(builder, selected, weights, tokens, k)?;
+                plus_shared(builder, precision, layer, x, y)
             },
         )
         .context("building the dense-all graph")?;
@@ -734,6 +842,7 @@ impl<'context> DenseConv<'context> {
             up: Vec::new(),
             down: Vec::new(),
             stored: None,
+            form: layer.form.clone(),
             ..*layer
         };
         let inner = SingleGraph::build(
@@ -745,7 +854,32 @@ impl<'context> DenseConv<'context> {
                 let filter = |builder: &mut MLGraphBuilder, part, first, count| {
                     dense_filter(builder, precision, [layer, &wide], part, first, count)
                 };
-                dense_conv_body(builder, precision, &wide, tokens, [x, ids, weights], filter)
+                let routing = [x, ids, weights];
+                let y = dense_conv_body(builder, precision, &wide, tokens, routing, filter)?;
+                let Some(shared) = &layer.form.shared else {
+                    return Ok(y);
+                };
+                // Wider than the layer's experts only where those are padded as well.
+                let expert = &*shared.expert;
+                let size = if hidden > layer.hidden { hidden } else { 0 };
+                let wide = MoeLayer {
+                    hidden: expert.hidden.max(size),
+                    stored: None,
+                    ..expert.clone()
+                };
+                let mut filter =
+                    |part| dense_filter(builder, precision, [expert, &wide], part, 0, 1);
+                let filters = [filter(Part::Gate)?, filter(Part::Up)?, filter(Part::Down)?];
+                let columns = as_columns(builder, x, [tokens, layer.dim])?;
+                let activation = expert.form.activation;
+                let out = conv_experts(builder, precision, activation, 1, columns, filters)?;
+                let out = builder.reshape(out, dims(&[layer.dim, tokens]))?;
+                let out = builder.transpose(out)?;
+                let out = match shared_gate(builder, precision, shared, x)? {
+                    Some(share) => builder.mul(out, share)?,
+                    None => out,
+                };
+                Ok(builder.add(y, out)?)
             },
         )
         .context("building the dense-conv graph")?;
@@ -836,22 +970,53 @@ fn dense_filter(
     precision.weight(builder, &shape, &scales, &filter)
 }
 
-/// `x / (1 + exp(-x))`, which is `x * sigmoid(x)`.
+/// `values / (1 + exp(-x))`, which is `values * sigmoid(x)`.
 ///
 /// The Neural Engine approximates `sigmoid` coarsely: an M4 Max returns values up to 0.03 off near
 /// 0.5, which put the output of a trained layer 2% off. It computes `exp` and the division to
 /// float16 accuracy. Where `exp` overflows float16, below -11, the quotient is 0 and the exact
-/// value is above -2e-4.
-pub fn silu_from_exp(
+/// `sigmoid` is below 2e-5.
+pub fn times_sigmoid(
     builder: &mut MLGraphBuilder,
     precision: Precision,
+    values: MLOperand,
     x: MLOperand,
 ) -> Result<MLOperand> {
     let one = precision.constant(builder, &[1, 1, 1, 1], &[1.0])?;
     let negative = builder.neg(x)?;
     let exp = builder.exp(negative)?;
     let divisor = builder.add(exp, one)?;
-    Ok(builder.div(x, divisor)?)
+    Ok(builder.div(values, divisor)?)
+}
+
+/// `[tokens, dim]` to one column of `dim` channels per token.
+fn as_columns(
+    builder: &mut MLGraphBuilder,
+    x: MLOperand,
+    [tokens, dim]: [usize; 2],
+) -> Result<MLOperand> {
+    let columns = builder.transpose(x)?;
+    Ok(builder.reshape(columns, dims(&[1, dim, 1, tokens]))?)
+}
+
+/// `count` experts on `columns`: `[1, count * dim, 1, tokens]`.
+fn conv_experts(
+    builder: &mut MLGraphBuilder,
+    precision: Precision,
+    activation: Activation,
+    count: usize,
+    columns: MLOperand,
+    [gate, up, down]: [MLOperand; 3],
+) -> Result<MLOperand> {
+    let both = [builder.conv2d(columns, gate)?, builder.conv2d(columns, up)?];
+    let hidden = activated(builder, precision, activation, both, |builder, by, x| {
+        times_sigmoid(builder, precision, by, x)
+    })?;
+    let per_expert = MLConv2dOptions {
+        groups: count as u32,
+        ..Default::default()
+    };
+    Ok(builder.conv2d_with_options(hidden, down, per_expert)?)
 }
 
 fn dense_conv_body(
@@ -871,8 +1036,7 @@ fn dense_conv_body(
     };
     let share = builder.scatter_elements_with_options(none, ids, weights, along)?;
     let share = builder.transpose(share)?;
-    let columns = builder.transpose(x)?;
-    let columns = builder.reshape(columns, dims(&[1, dim, 1, tokens]))?;
+    let columns = as_columns(builder, x, [tokens, dim])?;
 
     let block = (LARGEST_EXTENT / dim.max(hidden)).clamp(1, experts);
     let mut total = None;
@@ -881,15 +1045,9 @@ fn dense_conv_body(
         let gate = filter(builder, Part::Gate, first, count)?;
         let up = filter(builder, Part::Up, first, count)?;
         let down = filter(builder, Part::Down, first, count)?;
-        let gated = builder.conv2d(columns, gate)?;
-        let silu = silu_from_exp(builder, precision, gated)?;
-        let raised = builder.conv2d(columns, up)?;
-        let raised = builder.mul(silu, raised)?;
-        let per_expert = MLConv2dOptions {
-            groups: count as u32,
-            ..Default::default()
-        };
-        let out = builder.conv2d_with_options(raised, down, per_expert)?;
+        let filters = [gate, up, down];
+        let activation = layer.form.activation;
+        let out = conv_experts(builder, precision, activation, count, columns, filters)?;
         let out = builder.reshape(out, dims(&[1, count, dim, tokens]))?;
         let share = builder.slice(share, &[first as u32, 0], &dims(&[count, tokens]))?;
         let share = builder.reshape(share, dims(&[1, count, 1, tokens]))?;
@@ -988,9 +1146,11 @@ impl<'context> Ideal<'context> {
                 let all = builder.reshape(x, dims(&[tokens, 1, dim]))?;
                 let all = builder.expand(all, dims(&[tokens, k, dim]))?;
                 let all = builder.reshape(all, dims(&[experts, rows / experts, dim]))?;
-                let out = expert_ffn(builder, all, gate, up, down)?;
+                let matrices = [gate, up, down];
+                let out = expert_ffn(builder, precision, layer.form.activation, all, matrices)?;
                 let out = builder.reshape(out, dims(&[tokens, k, dim]))?;
-                weighted_sum(builder, out, weights, tokens, k)
+                let y = weighted_sum(builder, out, weights, tokens, k)?;
+                plus_shared(builder, precision, layer, x, y)
             },
         )
         .context("building the ideal graph")?;
@@ -1051,9 +1211,11 @@ impl<'context> GatherMatmul<'context> {
                 let up = builder.gather(constants.up, ids)?;
                 let down = builder.gather(constants.down, ids)?;
                 let rows = builder.reshape(x, dims(&[tokens, 1, 1, dim]))?;
-                let out = expert_ffn(builder, rows, gate, up, down)?;
+                let matrices = [gate, up, down];
+                let out = expert_ffn(builder, precision, layer.form.activation, rows, matrices)?;
                 let selected = builder.reshape(out, dims(&[tokens, k, dim]))?;
-                weighted_sum(builder, selected, weights, tokens, k)
+                let y = weighted_sum(builder, selected, weights, tokens, k)?;
+                plus_shared(builder, precision, layer, x, y)
             },
         )
         .context("building the gather-matmul graph")?;
@@ -1252,10 +1414,12 @@ fn binned_body(
     let gate = builder.gather(constants.gate, owner)?;
     let up = builder.gather(constants.up, owner)?;
     let down = builder.gather(constants.down, owner)?;
-    let out = expert_ffn(builder, rows, gate, up, down)?;
+    let matrices = [gate, up, down];
+    let out = expert_ffn(builder, precision, layer.form.activation, rows, matrices)?;
     let out = builder.reshape(out, dims(&[slots, dim]))?;
     let selected = builder.gather(out, slot)?;
-    weighted_sum(builder, selected, weights, tokens, k)
+    let y = weighted_sum(builder, selected, weights, tokens, k)?;
+    plus_shared(builder, precision, layer, x, y)
 }
 
 impl Strategy for BinnedMatmul<'_> {
@@ -1351,17 +1515,24 @@ impl<'context> SplitGrouped<'context> {
             let packed = builder.gather(x, slot_token)?;
             let out = expert_ffn(
                 &mut builder,
+                precision,
+                layer.form.activation,
                 packed,
-                constants.gate,
-                constants.up,
-                constants.down,
+                [constants.gate, constants.up, constants.down],
             )?;
             let flat = builder.reshape(out, dims(&[experts * bucket, dim]))?;
             // Combine: each (token, selection) reads its slot back, [tokens, k, dim].
             let selected = builder.gather(flat, slot_of)?;
             let pass = weighted_sum(&mut builder, selected, pass_weights, tokens, k)?;
             let carried = builder.mul(accumulated, carry)?;
-            let total = builder.add(carried, pass)?;
+            let mut total = builder.add(carried, pass)?;
+            if let Some(out) = shared_output(&mut builder, precision, layer, x)? {
+                // Once: in the first pass, which carries nothing.
+                let one = precision.constant(&mut builder, &[1], &[1.0])?;
+                let first = builder.sub(one, carry)?;
+                let out = builder.mul(out, first)?;
+                total = builder.add(total, out)?;
+            }
             let mut outputs = MLNamedOperands::new();
             outputs.insert("total", total);
             builder

@@ -10,6 +10,8 @@
 //! expert(e, v) = (silu(v @ gate[e]) * (v @ up[e])) @ down[e]
 //! ```
 //!
+//! [`RouterNorm`] and [`Form`] describe where a model differs from that.
+//!
 //! The reference evaluates exactly that, one token and one selected expert at a time.
 
 use std::borrow::Cow;
@@ -32,6 +34,9 @@ pub enum RouterNorm {
     SoftmaxThenTopK,
     /// As [`Self::SoftmaxThenTopK`], then divided by their sum (`norm_topk_prob`).
     SoftmaxThenTopKRenormalized,
+    /// A `sigmoid` per expert, then select, then divided by their sum. [`Form::selection_bias`]
+    /// is added to the scores that `topK` compares, not to those that become weights.
+    SigmoidThenTopKRenormalized,
 }
 
 impl RouterNorm {
@@ -40,6 +45,7 @@ impl RouterNorm {
             Self::SoftmaxOverTopK => "softmax-over-topk",
             Self::SoftmaxThenTopK => "softmax-then-topk",
             Self::SoftmaxThenTopKRenormalized => "softmax-then-topk-renormalized",
+            Self::SigmoidThenTopKRenormalized => "sigmoid-then-topk-renormalized",
         }
     }
 
@@ -48,9 +54,50 @@ impl RouterNorm {
             "softmax-over-topk" => Self::SoftmaxOverTopK,
             "softmax-then-topk" => Self::SoftmaxThenTopK,
             "softmax-then-topk-renormalized" => Self::SoftmaxThenTopKRenormalized,
+            "sigmoid-then-topk-renormalized" => Self::SigmoidThenTopKRenormalized,
             other => anyhow::bail!("unknown router normalization {other}"),
         })
     }
+}
+
+/// What an expert computes from `g = v @ gate` and `u = v @ up`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Activation {
+    /// `silu(g) * u`.
+    #[default]
+    Silu,
+    /// `gate * tanh(g / gate) * sigmoid(g) * up * tanh(u / up)`: `silu(g) * u` with both factors
+    /// bounded.
+    SituGlu { gate: f32, up: f32 },
+}
+
+impl Activation {
+    pub fn apply(self, g: f32, u: f32) -> f32 {
+        match self {
+            Self::Silu => silu(g) * u,
+            Self::SituGlu { gate, up } => {
+                gate * (g / gate).tanh() / (1.0 + (-g).exp()) * (up * (u / up).tanh())
+            }
+        }
+    }
+}
+
+/// An expert that every token uses beside the routed ones.
+#[derive(Clone, Debug)]
+pub struct SharedExpert {
+    /// A layer of one expert; its router is not used.
+    pub expert: Rc<MoeLayer>,
+    /// `[dim]`: the output counts `sigmoid(x @ gate)` times. Once where this is empty.
+    pub gate: Vec<f32>,
+}
+
+/// The parts of a layer that not every model has.
+#[derive(Clone, Debug, Default)]
+pub struct Form {
+    pub activation: Activation,
+    /// `[experts]` or empty, for [`RouterNorm::SigmoidThenTopKRenormalized`].
+    pub selection_bias: Vec<f32>,
+    pub shared: Option<SharedExpert>,
 }
 
 /// One of the three matrices of every expert.
@@ -76,7 +123,7 @@ impl Part {
 /// inputs]` with a scale per output.
 #[derive(Debug)]
 pub struct StoredExperts {
-    file: FileMap,
+    file: Rc<FileMap>,
     /// Position of the bytes and the scales, in the order of [`Part`].
     parts: [(Range<usize>, Vec<f32>); 3],
 }
@@ -108,6 +155,7 @@ pub struct MoeLayer {
     pub experts: usize,
     pub k: usize,
     pub norm: RouterNorm,
+    pub form: Form,
     /// `[dim, experts]`.
     pub router: Vec<f32>,
     /// `[experts, dim, hidden]`.
@@ -311,6 +359,7 @@ impl Fixture {
                 up,
                 down,
                 stored: None,
+                form: Form::default(),
             },
             x,
             expected: None,
@@ -320,7 +369,7 @@ impl Fixture {
     /// Reads a layer file of `scripts/moe_layer_from_checkpoint.py`: the router, the expert
     /// weights as 8-bit rows, an input and the results another implementation computed for it.
     pub fn open(path: &Path) -> Result<Self> {
-        let file = FileMap::open(path)?;
+        let file = Rc::new(FileMap::open(path)?);
         let (header, metadata) = SafeTensors::read_metadata(file.bytes())?;
         let values: &HashMap<String, String> =
             metadata.metadata().as_ref().context("no metadata")?;
@@ -357,17 +406,36 @@ impl Fixture {
             Ok(words.into_iter().map(f32::from_le_bytes).collect())
         };
         let tokens = metadata.info("x").context("tensor x")?.shape[0];
-        let part = |name: &str, outputs: usize, inputs: usize| -> Result<_> {
-            Ok((
-                find(name, Dtype::I8, &[experts, outputs, inputs])?,
-                floats(&format!("{name}.row_scale"), &[experts, outputs])?,
-            ))
+        let stored = |prefix: &str, experts: usize, hidden: usize| -> Result<_> {
+            let part = |name: &str, outputs: usize, inputs: usize| -> Result<_> {
+                let name = format!("{prefix}{name}");
+                Ok((
+                    find(&name, Dtype::I8, &[experts, outputs, inputs])?,
+                    floats(&format!("{name}.row_scale"), &[experts, outputs])?,
+                ))
+            };
+            Ok(Some(Rc::new(StoredExperts {
+                file: file.clone(),
+                parts: [
+                    part("gate", hidden, dim)?,
+                    part("up", hidden, dim)?,
+                    part("down", dim, hidden)?,
+                ],
+            })))
         };
-        let parts = [
-            part("gate", hidden, dim)?,
-            part("up", hidden, dim)?,
-            part("down", dim, hidden)?,
-        ];
+        let activation = match values.get("activation").map(String::as_str) {
+            None | Some("silu") => Activation::Silu,
+            Some("situ-glu") => Activation::SituGlu {
+                gate: text("situ_gate")?.parse()?,
+                up: text("situ_up")?.parse()?,
+            },
+            Some(other) => bail!("unknown activation {other}"),
+        };
+        // Tensors that a layer may lack are read as empty.
+        let optional = |name: &str, shape: &[usize]| match metadata.info(name) {
+            Some(_) => floats(name, shape),
+            None => Ok(Vec::new()),
+        };
         let router = floats("router", &[dim, experts])?;
         let x = floats("x", &[tokens, dim])?;
         let ids = words("ids", Dtype::I32, &[tokens, k])?;
@@ -381,6 +449,37 @@ impl Fixture {
             y_unrounded: floats("y_unrounded", &[tokens, dim])?,
         };
         let norm = RouterNorm::parse(text("norm")?)?;
+        let selection_bias = optional("selection_bias", &[experts])?;
+        ensure!(
+            selection_bias.is_empty() || norm == RouterNorm::SigmoidThenTopKRenormalized,
+            "a selection bias needs the sigmoid router"
+        );
+        let shared = match values.get("shared_hidden") {
+            None => None,
+            Some(hidden) => {
+                let hidden = hidden.parse()?;
+                let expert = MoeLayer {
+                    dim,
+                    hidden,
+                    experts: 1,
+                    k: 1,
+                    norm,
+                    form: Form {
+                        activation,
+                        ..Form::default()
+                    },
+                    router: Vec::new(),
+                    gate: Vec::new(),
+                    up: Vec::new(),
+                    down: Vec::new(),
+                    stored: stored("shared.", 1, hidden)?,
+                };
+                Some(SharedExpert {
+                    expert: Rc::new(expert),
+                    gate: optional("shared.router", &[dim])?,
+                })
+            }
+        };
         Ok(Self {
             kind: FixtureKind::Model,
             layer: MoeLayer {
@@ -393,7 +492,12 @@ impl Fixture {
                 gate: Vec::new(),
                 up: Vec::new(),
                 down: Vec::new(),
-                stored: Some(Rc::new(StoredExperts { file, parts })),
+                stored: stored("", experts, hidden)?,
+                form: Form {
+                    activation,
+                    selection_bias,
+                    shared,
+                },
             },
             x,
             expected: Some(expected),
@@ -433,6 +537,10 @@ fn shuffled(len: usize, rng: &mut Rng) -> Vec<usize> {
     order
 }
 
+pub fn sigmoid(v: f32) -> f32 {
+    1.0 / (1.0 + (-v).exp())
+}
+
 pub fn silu(v: f32) -> f32 {
     v / (1.0 + (-v).exp())
 }
@@ -468,10 +576,11 @@ impl MoeLayer {
     /// Reference routing: largest score first, equal scores by ascending expert id.
     pub fn route(&self, x: &[f32]) -> Routing {
         let logits = self.logits(x);
+        let scores = self.scores(&logits);
         let tokens = x.len() / self.dim;
         let mut ids = Vec::with_capacity(tokens * self.k);
         for t in 0..tokens {
-            let row = &logits[t * self.experts..(t + 1) * self.experts];
+            let row = &scores[t * self.experts..(t + 1) * self.experts];
             let mut order: Vec<usize> = (0..self.experts).collect();
             order.sort_by(|&a, &b| row[b].total_cmp(&row[a]).then(a.cmp(&b)));
             ids.extend(order[..self.k].iter().map(|&e| e as i32));
@@ -482,6 +591,20 @@ impl MoeLayer {
             ids,
             weights,
         }
+    }
+
+    /// What the selection compares: the logits, or what ranks differently from them.
+    fn scores(&self, logits: &[f32]) -> Vec<f32> {
+        let mut scores = logits.to_vec();
+        if self.norm == RouterNorm::SigmoidThenTopKRenormalized {
+            scores.iter_mut().for_each(|v| *v = sigmoid(*v));
+            for row in scores.chunks_mut(self.experts) {
+                for (score, bias) in row.iter_mut().zip(&self.form.selection_bias) {
+                    *score += bias;
+                }
+            }
+        }
+        scores
     }
 
     /// Routing weights for a given selection, following [`RouterNorm`].
@@ -510,6 +633,11 @@ impl MoeLayer {
                     }
                     weights.extend(values);
                 }
+                RouterNorm::SigmoidThenTopKRenormalized => {
+                    let values = selected.iter().map(|&e| sigmoid(row[e as usize]));
+                    let sum: f32 = values.clone().sum();
+                    weights.extend(values.map(|v| v / sum));
+                }
             }
         }
         weights
@@ -521,8 +649,8 @@ impl MoeLayer {
         if self.k == self.experts {
             return None;
         }
-        let logits = self.logits(x);
-        logits
+        let scores = self.scores(&self.logits(x));
+        scores
             .chunks(self.experts)
             .map(|row| {
                 let mut sorted = row.to_vec();
@@ -580,7 +708,7 @@ impl MoeLayer {
         }
         out.fill(0.0);
         for h in 0..hidden {
-            let activation = silu(gated[h]) * raised[h];
+            let activation = self.form.activation.apply(gated[h], raised[h]);
             for d in 0..dim {
                 out[d] += activation * down[h * dim + d];
             }
@@ -603,7 +731,27 @@ impl MoeLayer {
                 }
             }
         }
+        self.add_shared(x, &mut y);
         y
+    }
+
+    /// Adds the output of the shared expert, if the layer has one.
+    pub fn add_shared(&self, x: &[f32], y: &mut [f32]) {
+        let Some(SharedExpert { expert, gate }) = &self.form.shared else {
+            return;
+        };
+        let mut out = vec![0.0; self.dim];
+        for (token, y) in x.chunks_exact(self.dim).zip(y.chunks_exact_mut(self.dim)) {
+            expert.expert(0, token, &mut out);
+            let share = if gate.is_empty() {
+                1.0
+            } else {
+                sigmoid(token.iter().zip(gate).map(|(v, g)| v * g).sum())
+            };
+            for (y, out) in y.iter_mut().zip(&out) {
+                *y += share * out;
+            }
+        }
     }
 
     /// Checks that `ids` is a valid top-k selection of the router scores: no repeated expert
@@ -611,8 +759,8 @@ impl MoeLayer {
     /// implementation-defined tie order. Scores less than `slack` apart count as equal, for
     /// a router evaluated in a narrower type.
     pub fn validate_selection(&self, x: &[f32], ids: &[i32], slack: f32) -> Result<()> {
-        let logits = self.logits(x);
-        for (t, (row, selected)) in logits
+        let scores = self.scores(&self.logits(x));
+        for (t, (row, selected)) in scores
             .chunks(self.experts)
             .zip(ids.chunks(self.k))
             .enumerate()

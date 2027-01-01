@@ -205,7 +205,7 @@ iPhone, MIGraphX and TensorRT-RTX.
 
 Burn CPU is a reference interpreter: keep `--dim`, `--hidden` and `--tokens` small there.
 `--norm` selects the routing weights (`softmax-over-topk`, `softmax-then-topk`,
-`softmax-then-topk-renormalized`). `--layer FILE` runs a layer of a published model instead, with
+`softmax-then-topk-renormalized`, `sigmoid-then-topk-renormalized`). `--layer FILE` runs a layer of a published model instead, with
 an input that the model computed: [A layer of a published model](moe-on-devices.md#a-layer-of-a-published-model).
 The process exits with an error when a strategy is
 incorrect; a strategy a backend cannot build is reported as failed with its error.

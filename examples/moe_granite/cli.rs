@@ -64,7 +64,7 @@ mod model;
 
 use device::{FileMap, Usage};
 use graphs::{DenseConv, Meter, Part, Precision, Strategy, Target};
-use model::{MoeLayer, RouterNorm, Routing, silu};
+use model::{Form, MoeLayer, RouterNorm, Routing, silu};
 
 /// Router-logit gap under which a different selection is a tie-order difference.
 const NEAR_TIE: f32 = 1e-4;
@@ -690,6 +690,7 @@ fn moe_layer_from_linear(
         up: vec![0.0; experts * dim * hidden],
         down: vec![0.0; experts * hidden * dim],
         stored: None,
+        form: Form::default(),
     };
     for e in 0..experts {
         for d in 0..dim {
@@ -1099,6 +1100,7 @@ fn mapped_graph(
         up: Vec::new(),
         down: Vec::new(),
         stored: None,
+        form: Form::default(),
     };
     // Rows of the parts within an expert: `input` holds the gate rows, then the up rows.
     let rows = |part: Part, first: usize, count: usize| {
@@ -2188,6 +2190,7 @@ mod tests {
             up: vec![0.0; 6],
             down: vec![0.0; 6],
             stored: None,
+            form: Form::default(),
         });
         let x = [1.0f32, 0.0, 0.0, 1.0];
         let run = |ids: Vec<i32>| MoeRun {

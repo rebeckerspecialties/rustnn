@@ -86,23 +86,45 @@ python3 scripts/moe_layer_from_checkpoint.py --config OLMoE-1B-7B-0924/config.js
 make benchmark-moe MOE_BACKEND=coreml MOE_ARGS="--layer target/moe-olmoe/layer.safetensors --device npu --precision w8 --route export --tokens 16 --strategies graph-dense-conv,graph-dense-conv:1040"
 ```
 
-It knows `allenai/OLMoE-1B-7B-0924`; another model needs its router, expert and decoder layer
-described in the script. Errors count relative to the largest output of the layer. On a phone, package
-the directory of the layer file with `--data` and pass `--layer model/layer.safetensors`.
+The script knows the first expert layer of these models. Run on the same weights, their published PyTorch
+code chooses the same experts for the 64 tokens and returns the same output within 5e-7 (all tokens of OLMoE,
+the first 8 of the other two):
 
-2027-01-01, M4 Max, macOS 27.3.1 in Low Power Mode, first layer of OLMoE (64 experts of 2048 x 1024,
-k = 8), `w8`, p50 of two processes:
-
-| Request | Strategy | 1 token | 16 tokens | Largest relative error |
+| Model | Experts | Router | Shared expert | 8-bit weights of the layer |
 |---|---|---|---|---|
-| NPU | `graph-dense-conv` | 22.7 / 18.3 ms | 18.8 / 18.8 ms | 7.2e-4 |
-| | `graph-dense-conv:1040` | 4.2 / 4.2 ms | 5.0 / 5.0 ms | 7.2e-4 |
-| GPU | `graph-gather-matmul` | 1.8 / 1.6 ms | 31.9 / 13.5 ms | 4.1e-4 |
-| | `graph-dense-all` | 2.7 / 2.7 ms | 3.5 / 3.6 ms | 4.1e-4 |
+| `allenai/OLMoE-1B-7B-0924` | 64 of 2048 x 1024, k = 8 | softmax, then top-k | none | 402 MB |
+| `KRAFTON/Raon-1-mini` | 128 of 2560 x 1088, k = 6, `tanh`-bounded SiLU | sigmoid, a bias for the selection only, renormalized | added | 1078 MB |
+| `Cloudflare/clef-2` | 256 of 2048 x 512, k = 8 | softmax, then top-k, renormalized | times a sigmoid gate | 808 MB |
 
-The Neural Engine of the M4 Max reads the filters of some expert sizes, 2048 x 1024 and 2560 x 1088
-among them, several times slower than those of their neighbours. Zeros that widen the hidden vector
-from 1024 to 1040 avoid it and do not change the result.
+Another model needs its router, expert and decoder layer described in the script. `--tensors` takes several
+files. Errors count relative to the largest output of the layer. On a phone, package the directory of the layer
+file with `--data` and pass `--layer model/layer.safetensors`.
+
+2027-01-01, M4 Max, macOS 27.3.1 in High Power Mode, p50 in ms of two processes, every result correct.
+The Neural Engine runs `w8`, the GPU float16:
+
+| Model | NPU, `graph-dense-conv` | | GPU, `graph-gather-matmul` | | GPU, `graph-dense-all` | |
+|---|---|---|---|---|---|---|
+| | 1 token | 16 tokens | 1 token | 16 tokens | 1 token | 16 tokens |
+| OLMoE, `:1040` on the NPU | 3.6 / 3.5 | 4.1 / 4.1 | 1.1 / 1.1 | 10.6 / 10.5 | 2.1 / 2.0 | 2.6 / 2.6 |
+| Raon-1-mini, `:1120` on the NPU | 9.3 / 9.3 | 11.4 / 11.4 | 1.2 / 1.2 | 11.4 / 11.4 | 4.7 / 4.7 | 6.1 / 6.2 |
+| Clef-2 | 6.9 / 6.9 | 9.1 / 9.2 | 0.8 / 0.8 | 6.2 / 6.2 | 3.6 / 3.6 | 4.7 / 4.7 |
+| Largest relative error | 8.5e-4 | 9.4e-4 | 5.1e-4 | 4.1e-4 | 5.1e-4 | 4.1e-4 |
+
+- The time of the Neural Engine follows the size of the whole layer, about 115 GB of weights per second, not
+  the number of chosen experts. On the GPU, reading only the chosen experts is faster for one token, and
+  evaluating all of them for 16.
+- The Neural Engine of the M4 Max reads the filters of some expert sizes several times slower than those of
+  their neighbours. Without the zeros that widen the hidden vector, OLMoE takes 18.0 ms and Raon-1-mini 41.6 ms
+  for one token. Clef-2 gains nothing from them: 7.1 ms with 528 hidden values. The zeros do not change the
+  result.
+- The memory of a GPU run depends on the [compile route](../integration/coreml.md#compile-routes). For one token
+  with `graph-gather-matmul` the process holds, for 0.8, 2.1 and 1.6 GB of float16 weights in the order of the
+  table, 7.0, 18.2 and 13.7 GB with `--route auto`, and 3.0, 8.9 and 6.7 GB with `--route export`, which is not
+  slower.
+- `w8` on the GPU is for small layers: with `--route auto` Core ML widens the weights on one processor
+  thread while it loads the graph. The whole run took 20 s for OLMoE and 52 s for Raon-1-mini, against 3 and 5 s
+  in float16.
 
 ### Reference: the Granite model on a MacBook Pro M4 Max
 

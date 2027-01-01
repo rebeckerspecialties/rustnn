@@ -624,7 +624,13 @@ fn run(args: &Args) -> Result<Value> {
         .as_ref()
         .map(|path| Fixture::open(&device::input_path(path)))
         .transpose()?;
+    // Only the kernels need the whole layer as float32. It would count as memory of the graphs.
+    let kernels = args
+        .strategies
+        .as_ref()
+        .is_none_or(|list| list.split(',').any(|s| s.trim().starts_with("kernel")));
     if let Some(opened) = &mut opened
+        && kernels
         && precision != Precision::W8
     {
         opened.layer.load_floats();
@@ -780,6 +786,7 @@ pub fn entry(arguments: impl IntoIterator<Item = OsString>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use model::{Activation, Form, SharedExpert};
 
     fn small_args(norm: &str) -> Args {
         Args::parse_from([
@@ -963,9 +970,15 @@ mod tests {
         }
     }
 
+    /// A random layer whose weights are values of [`graphs::Precision::W8`].
+    fn rounded_layer(shape: FixtureShape, norm: RouterNorm, seed: u64) -> (MoeLayer, Vec<f32>) {
+        let random = Fixture::new(FixtureKind::Random, shape, norm, seed).unwrap();
+        (graphs::rounded_to_int8(&random.layer), random.x)
+    }
+
     /// Writes what `scripts/moe_layer_from_checkpoint.py` writes, for a random layer whose results
-    /// come from the scalar reference.
-    fn write_layer_file(path: &std::path::Path, spoil: bool) {
+    /// come from the scalar reference. `whole` gives it every part that a layer can have.
+    fn write_layer_file(path: &std::path::Path, whole: bool, spoil: bool) {
         use safetensors::{Dtype, tensor::TensorView};
         let (tokens, dim, hidden, experts, k) = (6, 12, 10, 6, 2);
         let shape = FixtureShape {
@@ -975,100 +988,157 @@ mod tests {
             experts,
             k,
         };
-        let random = Fixture::new(FixtureKind::Random, shape, RouterNorm::SoftmaxThenTopK, 5);
-        let Fixture { layer, x, .. } = random.unwrap();
-        let layer = graphs::rounded_to_int8(&layer);
-        let routing = layer.route(&x);
-        let mut y = layer.reference(&x, &routing);
-        if spoil {
-            y[3] += 0.01;
-        }
-        let bytes =
-            |values: &[f32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
-        let ids = routing.ids.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let mut tensors = vec![
-            (
-                "router".to_string(),
-                Dtype::F32,
-                vec![dim, experts],
-                bytes(&layer.router),
-            ),
-            ("x".to_string(), Dtype::F32, vec![tokens, dim], bytes(&x)),
-            ("y".to_string(), Dtype::F32, vec![tokens, dim], bytes(&y)),
-            (
-                "y_unrounded".to_string(),
-                Dtype::F32,
-                vec![tokens, dim],
-                bytes(&y),
-            ),
-            ("ids".to_string(), Dtype::I32, vec![tokens, k], ids),
-            (
-                "weights".to_string(),
-                Dtype::F32,
-                vec![tokens, k],
-                bytes(&routing.weights),
-            ),
-        ];
-        for (name, values, inputs, outputs) in [
-            ("gate", &layer.gate, dim, hidden),
-            ("up", &layer.up, dim, hidden),
-            ("down", &layer.down, hidden, dim),
-        ] {
-            let mut rows = Vec::new();
-            for block in values.chunks_exact(inputs * outputs) {
-                for output in 0..outputs {
-                    rows.extend(block[output..].iter().step_by(outputs));
-                }
-            }
-            let (stored, scale) =
-                graphs::quantize(&[experts * outputs, inputs], &[experts * outputs, 1], &rows);
-            let stored = stored.into_iter().map(|v| v as u8).collect();
-            tensors.push((
-                name.to_string(),
-                Dtype::I8,
-                vec![experts, outputs, inputs],
-                stored,
-            ));
-            let name = format!("{name}.row_scale");
-            tensors.push((name, Dtype::F32, vec![experts, outputs], bytes(&scale)));
-        }
-        let views = tensors.iter().map(|(name, dtype, shape, data)| {
-            let view = TensorView::new(*dtype, shape.clone(), data).unwrap();
-            (name.as_str(), view)
-        });
-        let metadata = [
-            ("norm", layer.norm.name().to_string()),
+        let norm = if whole {
+            RouterNorm::SigmoidThenTopKRenormalized
+        } else {
+            RouterNorm::SoftmaxThenTopK
+        };
+        let (mut layer, x) = rounded_layer(shape, norm, 5);
+        let plain = layer.route(&x);
+        let mut metadata = vec![
+            ("norm", norm.name().to_string()),
             ("experts", experts.to_string()),
             ("k", k.to_string()),
             ("dim", dim.to_string()),
             ("hidden", hidden.to_string()),
         ];
-        let metadata = metadata.map(|(key, value)| (key.to_string(), value));
-        safetensors::serialize_to_file(views, Some(metadata.into()), path).unwrap();
+        let bytes =
+            |values: &[f32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let mut tensors = Vec::new();
+        if whole {
+            let activation = Activation::SituGlu { gate: 0.5, up: 0.7 };
+            let one = FixtureShape {
+                hidden: 8,
+                experts: 1,
+                k: 1,
+                ..shape
+            };
+            let (mut expert, _) = rounded_layer(one, norm, 6);
+            expert.form.activation = activation;
+            let gate: Vec<f32> = (0..dim).map(|d| 0.3 - 0.1 * d as f32).collect();
+            // Large enough to change which experts are selected.
+            let selection_bias: Vec<f32> = (0..experts).map(|e| 0.2 * e as f32).collect();
+            tensors.push((
+                "shared.router".to_string(),
+                Dtype::F32,
+                vec![dim],
+                bytes(&gate),
+            ));
+            let bias = bytes(&selection_bias);
+            tensors.push((
+                "selection_bias".to_string(),
+                Dtype::F32,
+                vec![experts],
+                bias,
+            ));
+            metadata.extend([
+                ("activation", "situ-glu".to_string()),
+                ("situ_gate", "0.5".to_string()),
+                ("situ_up", "0.7".to_string()),
+                ("shared_hidden", "8".to_string()),
+            ]);
+            layer.form = Form {
+                activation,
+                selection_bias,
+                shared: Some(SharedExpert {
+                    expert: expert.into(),
+                    gate,
+                }),
+            };
+        }
+        let routing = layer.route(&x);
+        assert_eq!(routing.ids != plain.ids, whole);
+        let mut y = layer.reference(&x, &routing);
+        if spoil {
+            y[3] += 0.01;
+        }
+        let ids = routing.ids.iter().flat_map(|v| v.to_le_bytes()).collect();
+        tensors.push(("ids".to_string(), Dtype::I32, vec![tokens, k], ids));
+        for (name, shape, values) in [
+            ("router", vec![dim, experts], &layer.router),
+            ("x", vec![tokens, dim], &x),
+            ("y", vec![tokens, dim], &y),
+            ("y_unrounded", vec![tokens, dim], &y),
+            ("weights", vec![tokens, k], &routing.weights),
+        ] {
+            tensors.push((name.to_string(), Dtype::F32, shape, bytes(values)));
+        }
+        let shared = layer.form.shared.as_ref().map(|shared| &*shared.expert);
+        for (prefix, layer) in [("", Some(&layer)), ("shared.", shared)] {
+            let Some(layer) = layer else { continue };
+            for (name, part) in [
+                ("gate", graphs::Part::Gate),
+                ("up", graphs::Part::Up),
+                ("down", graphs::Part::Down),
+            ] {
+                let [inputs, outputs] = part.shape(layer);
+                let mut rows = Vec::new();
+                for block in layer
+                    .floats(part, 0, layer.experts)
+                    .chunks_exact(inputs * outputs)
+                {
+                    for output in 0..outputs {
+                        rows.extend(block[output..].iter().step_by(outputs));
+                    }
+                }
+                let count = layer.experts * outputs;
+                let (stored, scale) = graphs::quantize(&[count, inputs], &[count, 1], &rows);
+                let stored = stored.into_iter().map(|v| v as u8).collect();
+                let shape = vec![layer.experts, outputs, inputs];
+                let name = format!("{prefix}{name}");
+                let scales = vec![layer.experts, outputs];
+                tensors.push((
+                    format!("{name}.row_scale"),
+                    Dtype::F32,
+                    scales,
+                    bytes(&scale),
+                ));
+                tensors.push((name, Dtype::I8, shape, stored));
+            }
+        }
+        let views = tensors.iter().map(|(name, dtype, shape, data)| {
+            let view = TensorView::new(*dtype, shape.clone(), data).unwrap();
+            (name.as_str(), view)
+        });
+        let metadata = metadata
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value))
+            .collect();
+        safetensors::serialize_to_file(views, Some(metadata), path).unwrap();
     }
 
     #[test]
     #[cfg(feature = "burn-cpu-runtime")]
     fn a_layer_file_runs_from_its_8_bit_rows_and_as_floats() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("layer.safetensors");
-        write_layer_file(&path, false);
-        let mut args = small_args("softmax-over-topk");
-        args.layer = Some(path);
-        args.tokens = 6;
-        let graphs = "graph-dense-all,graph-gather-matmul,graph-dense-conv,graph-dense-conv:13";
-        args.strategies = Some(graphs.to_string());
-        for precision in ["w8", "f32"] {
-            args.target.precision = precision.to_string();
-            let report = run(&args).unwrap();
-            assert!(all_correct(&report), "{report:#}");
-            let scenarios = report["scenarios"].as_array().unwrap();
-            assert_eq!(scenarios.len(), 2);
-            for scenario in scenarios {
-                // The file sets the sizes and the normalization, not the arguments.
-                assert_eq!(scenario["router_norm"], "softmax-then-topk");
-                assert_eq!(scenario["layer_file"]["ids_match"], json!(true));
-                assert_eq!(scenario["strategies"].as_array().unwrap().len(), 4);
+        for whole in [false, true] {
+            let path = directory.path().join(format!("{whole}.safetensors"));
+            write_layer_file(&path, whole, false);
+            let mut args = small_args("softmax-over-topk");
+            args.layer = Some(path);
+            args.tokens = 6;
+            let graphs = "graph-dense-all,graph-gather-matmul,graph-binned-matmul,\
+                          graph-split-grouped,graph-dense-conv,graph-dense-conv:13";
+            let kernels = "kernel-decode-direct,kernel-prefill-grouped";
+            args.strategies = Some(format!("{graphs},{kernels}"));
+            // One slot per expert and pass, so that the split form needs several passes.
+            args.bucket_slack = 0.1;
+            for (precision, strategies) in [("w8", 6), ("f32", 8)] {
+                args.target.precision = precision.to_string();
+                let report = run(&args).unwrap();
+                assert!(all_correct(&report), "{report:#}");
+                let scenarios = report["scenarios"].as_array().unwrap();
+                assert_eq!(scenarios.len(), 2);
+                for scenario in scenarios {
+                    // The file sets the sizes and the normalization, not the arguments.
+                    let norm = scenario["router_norm"].as_str().unwrap();
+                    assert_eq!(norm.starts_with("sigmoid"), whole);
+                    assert_eq!(scenario["layer_file"]["ids_match"], json!(true));
+                    let run = scenario["strategies"].as_array().unwrap().len();
+                    assert!(run == strategies || run == strategies - 1, "{scenario:#}");
+                }
+                let split = strategy(&report, "prefill", "graph-split-grouped");
+                assert!(split["counters"]["passes"].as_u64() > Some(1), "{split:#}");
             }
         }
     }
@@ -1103,7 +1173,7 @@ mod tests {
     fn a_layer_file_with_other_results_is_refused() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("layer.safetensors");
-        write_layer_file(&path, true);
+        write_layer_file(&path, false, true);
         let mut args = small_args("softmax-over-topk");
         args.layer = Some(path);
         args.tokens = 6;
