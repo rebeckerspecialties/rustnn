@@ -68,6 +68,12 @@ which weights CoreML keeps decompressed ([Compile routes](../integration/coreml.
 before calling a time a neural engine result. `--plan` of `moe_routed_layer` adds Core ML's compute
 plan to every strategy, also on a phone; it is a plan, not a trace.
 
+The whole decoder on the Neural Engine, from the 8-bit weights:
+
+```bash
+make benchmark-moe-granite MOE_BACKEND=coreml MOE_GRANITE_DIR=target/moe-granite/device MOE_ARGS="--weights mapped --device npu --precision w8 --route native --surfaces --replay none --generate graph-decoder --json target/granite-mac-decoder.json"
+```
+
 ### Reference: the Granite model on a MacBook Pro M4 Max
 
 2026-12-31, macOS 27.3.1, two processes for the first two rows. "Reference" is the float32 PyTorch trace.
@@ -80,7 +86,16 @@ plan to every strategy, also on a phone; it is a plan, not a trace.
 | Core ML graphs, float32, CPU request, `graph-gather-matmul` | equal the reference | 114 to 115 ms | 16.7 GB |
 | Core ML graphs, float16, NPU request, `graph-gather-matmul` | turn 1 equal, turns 2 and 3 differ | 113 to 114 ms | 23.7 GB |
 
-Every layer of the last row is within its limits when it is replayed on the traced inputs (relative error
+The decoder on the Neural Engine and the CPU kernel, both from 8-bit weights, two processes each. The
+decoder's tokens equal `expected.json` in turns 1 and 2 and for the first 29 of 40 in turn 3:
+
+| Run | Per token | Processor time per token | Processor energy per token |
+|---|---|---|---|
+| `graph-decoder`, NPU request, 6 layers per graph | 16.3 to 17.0 ms | 1.2 to 1.6 ms | 4 to 6 mJ |
+| CPU kernel, `--threads 2` | 10.5 to 11.5 ms | 17 to 18.5 ms | 105 to 109 mJ |
+| CPU kernel, 16 threads (the default here) | 13.3 to 14.4 ms | 43 to 50 ms | 175 to 191 mJ |
+
+Every layer of the last row of the first table is within its limits when it is replayed on the traced inputs (relative error
 1.4e-3, no unexplained expert), so its tokens differ through float16 rounding that adds up over the
 conversation, not through one wrong step. Core ML planned that run for the CPU.
 
@@ -151,7 +166,18 @@ on_device iphone-tokens.json granite --model-dir model --trace model/granite_tra
 on_device iphone-replay.json granite --model-dir model --trace model/granite_trace.safetensors \
   --backend coreml --device gpu --replay-layers 2 --generate none \
   --replay kernel,graph-dense-all,graph-binned-matmul,graph-split-grouped
+
+# D. The same three turns on the neural engine, whole layers in graphs.
+on_device iphone-decoder.json granite --model-dir model --trace model/granite_trace.safetensors \
+  --weights mapped --backend coreml --device npu --precision w8 --route export --cache bundles \
+  --surfaces --replay none --generate graph-decoder --chunk-layers 3
 ```
+
+D compiles the graphs on its first launch and then needs free storage for the app, the compiled
+graphs (1.3 GB) and Core ML's copy of them for the Neural Engine. Launch it again with
+`run --installed` for the times of a prepared app. Look at `neural_bytes` in
+`usage_after_build`: if it is 0, Core ML
+[put the graphs on the CPU](../integration/coreml.md#compiled-bundle-cache).
 
 A and C leave out `graph-gather-matmul`. Its prefill copies one weight block per token and expert, 1.6 GB
 for 64 tokens at this size. On an iPhone 12 with 4 GB it neither finished in five minutes nor was
@@ -174,6 +200,29 @@ weights mapped from the app bundle, three chat turns, tokens as in `expected.jso
 | 1, 48 tokens | 4790 / 3970 ms | 24.3 / 24.0 ms | 23 / 26 MB, 19 / 26 MB | 44 / 42 MB | 11 MB |
 | 2, 45 tokens | 241 / 247 ms | 22.7 / 23.3 ms | 27 / 26 MB, 26 / 26 MB | 44 / 42 MB | 17 MB |
 | 3, 40 tokens | 598 / 639 ms | 24.0 / 24.9 ms | 27 / 29 MB, 27 / 29 MB | 44 / 42 MB | 23 MB |
+
+The decoder on the Neural Engine (D) against the CPU kernel (B), two launches each, ranges over the
+three turns. The tokens of B equal `expected.json`. Those of D equal it in turns 1 and 3 and for the
+first 39 of 45 in turn 2: D computes in float16 and rounds the output matrices of the experts to 8 bits once
+more, to merge them into one. On 768 tokens of text that second rounding raised the perplexity from 11.95
+to 11.97 (float32 weights: 11.89). Peak is the largest footprint of the process, which is reached while the
+graphs are built:
+
+| Run | Per token | Processor time per token | Processor energy per token | Peak | Footprint while generating | Held by the Neural Engine |
+|---|---|---|---|---|---|---|
+| D, 6 layers per graph | 52 to 53 ms | 4.3 to 5.1 ms | 6.2 to 6.5 mJ | 712 / 706 MB | 79 MB | 1340 MB |
+| D, 3 layers per graph | 57 to 58 ms | 4.8 to 6.1 ms | 5.9 to 6.6 mJ | 394 / 381 MB | 80 MB | 1341 MB |
+| D, 2 layers per graph | 58 to 59 ms | 6.4 to 7.2 ms | 7.3 to 8.1 mJ | 282 / 278 MB | 82 MB | 1342 MB |
+| B, 2 threads | 21 to 23 ms | 32 to 34 ms | 77 to 94 mJ | 39 MB | 28 MB | 0 |
+
+The first token after 18 new prompt tokens takes 149 to 170 ms with D, and after 40 new ones 245 to 286 ms:
+a pass takes as long for 8 tokens as for one. The graphs are ready 72 to 78 s after the first launch of a new
+install and 7 to 8 s after the next.
+
+D leaves the GPU free and the processor nearly so, and is two to three times slower than B. Choose it for
+long prompts, for generation that runs beside other work, and where energy counts. It is not the run that
+moves the least memory: it evaluates all 32 experts, so every pass reads all 1.3 GB of weights, where
+B reads the 8 selected ones, about 0.43 GB.
 
 One routed layer (A), float16, k = 8, p50 in ms, correct unless noted:
 

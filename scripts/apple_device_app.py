@@ -54,14 +54,15 @@ def package(args):
         [
             "xcrun", "--sdk", sdk, "swiftc", "-O", "-parse-as-library",
             "-target", triple + args.minimum_os, str(host), str(library),
-            "-framework", "CoreML", "-framework", "Foundation",
+            "-framework", "CoreML", "-framework", "CoreVideo", "-framework", "Foundation",
             "-lc++", "-lobjc", "-liconv",
             "-o", str(app / args.name),
         ],
         check=True,
     )
     if args.data:
-        shutil.copytree(args.data, app / args.data_name)
+        # Clones on APFS: a model of gigabytes takes no time and no space.
+        subprocess.run(["cp", "-cR", str(args.data), str(app / args.data_name)], check=True)
     info = {
         "CFBundleIdentifier": args.bundle_id,
         "CFBundleName": args.name,
@@ -106,7 +107,8 @@ def run(args):
     bundle_id = plistlib.loads((app / "Info.plist").read_bytes())["CFBundleIdentifier"]
     remote = f"receipt-{int(time.time())}.json"
     arguments = [remote if a == "@RECEIPT@" else a for a in args.arguments]
-    devicectl("device", "install", "app", "--device", args.device, str(app))
+    if not args.installed:
+        devicectl("device", "install", "app", "--device", args.device, str(app))
     launch = Path(args.receipt).with_suffix(".launch.json")
     devicectl(
         "device", "process", "launch", "--device", args.device, "--terminate-existing",
@@ -150,6 +152,7 @@ def main():
     r.add_argument("--device", required=True, help="device identifier from `xcrun devicectl list devices`")
     r.add_argument("--app", required=True)
     r.add_argument("--receipt", required=True, help="local path for the fetched receipt")
+    r.add_argument("--installed", action="store_true", help="launch the installed app; a new install makes the system prepare Core ML models again")
     r.add_argument("--timeout", type=int, default=900)
     r.add_argument("arguments", nargs=argparse.REMAINDER, help="-- followed by the app's arguments")
     r.set_defaults(function=run)

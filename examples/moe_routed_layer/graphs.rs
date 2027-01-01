@@ -91,10 +91,10 @@ pub trait Strategy {
 /// Where Core ML plans to run a graph: the number of operations per device, the devices of
 /// `topk`, and the estimated share of the cost per device.
 #[cfg(feature = "coreml-runtime")]
-pub fn plan(strategy: &dyn Strategy) -> Option<serde_json::Value> {
+pub fn plan(roles: &[(&'static str, &MLGraph<'_>)]) -> Option<serde_json::Value> {
     use std::collections::BTreeMap;
     let mut graphs = serde_json::Map::new();
-    for (role, graph) in strategy.graphs() {
+    for &(role, graph) in roles {
         let placements = match graph.rustnn_coreml_compute_plan()? {
             Ok(placements) => placements,
             Err(error) => {
@@ -123,8 +123,7 @@ pub fn plan(strategy: &dyn Strategy) -> Option<serde_json::Value> {
 }
 
 #[cfg(not(feature = "coreml-runtime"))]
-pub fn plan(strategy: &dyn Strategy) -> Option<serde_json::Value> {
-    strategy.graphs();
+pub fn plan(_roles: &[(&'static str, &MLGraph<'_>)]) -> Option<serde_json::Value> {
     None
 }
 
@@ -145,6 +144,17 @@ pub struct Target {
     /// CoreML compile route: auto, native or export (needs the `coreml-export` feature).
     #[arg(long, default_value = "auto")]
     pub route: String,
+    /// Keep compiled CoreML bundles in this directory (under the app's caches on a device), so
+    /// that a later run loads them instead of compiling.
+    #[arg(long)]
+    pub cache: Option<std::path::PathBuf>,
+    /// Keep float16 tensors in IOSurface memory, which the neural engine uses without a copy
+    /// (CoreML).
+    #[arg(long)]
+    pub surfaces: bool,
+    /// Keep `past_*`/`present_*` pairs of a graph inside the CoreML model.
+    #[arg(skip)]
+    pub carry_state: bool,
 }
 
 impl Target {
@@ -168,12 +178,15 @@ impl Target {
         let mut rustnn = RustNNOptions::default();
         rustnn.coreml.reuse_tensor_storage = true;
         rustnn.coreml.output_backings = true;
+        rustnn.coreml.surface_tensors = self.surfaces;
         rustnn.coreml.compile_route = match self.route.as_str() {
             "auto" => CoremlCompileRoute::Auto,
             "native" => CoremlCompileRoute::Native,
             "export" => CoremlCompileRoute::RustExport,
             other => bail!("unknown route {other}"),
         };
+        rustnn.coreml.compiled_bundle_cache = self.cache.as_deref().map(super::device::output_path);
+        rustnn.coreml.carry_state_automatically = self.carry_state;
         // MIGraphX compiles for seconds to minutes; a second run loads the programs.
         rustnn.migraphx.program_caching = true;
         let mut options = MLContextOptions::new(power, accelerated).with_rustnn_options(rustnn);
@@ -187,6 +200,7 @@ impl Target {
         Ok(match self.precision.as_str() {
             "f16" => Precision::F16,
             "f32" => Precision::F32,
+            "w8" => Precision::W8,
             "auto" => {
                 let native = matches!(
                     context.rustnn_backend(),
@@ -208,6 +222,8 @@ impl Target {
 pub enum Precision {
     F16,
     F32,
+    /// Float16 with the expert weights stored as int8 constants, one scale per output.
+    W8,
 }
 
 impl Precision {
@@ -215,21 +231,22 @@ impl Precision {
         match self {
             Self::F16 => "f16",
             Self::F32 => "f32",
+            Self::W8 => "w8",
         }
     }
 
-    fn data_type(self) -> MLOperandDataType {
+    pub fn data_type(self) -> MLOperandDataType {
         match self {
-            Self::F16 => MLOperandDataType::Float16,
+            Self::F16 | Self::W8 => MLOperandDataType::Float16,
             Self::F32 => MLOperandDataType::Float32,
         }
     }
 
-    fn descriptor(self, shape: &[usize]) -> MLOperandDescriptor {
+    pub fn descriptor(self, shape: &[usize]) -> MLOperandDescriptor {
         MLOperandDescriptor::new(self.data_type(), shape.iter().map(|&d| d as u64).collect())
     }
 
-    fn constant(
+    pub fn constant(
         self,
         builder: &mut MLGraphBuilder,
         shape: &[usize],
@@ -237,15 +254,36 @@ impl Precision {
     ) -> Result<MLOperand> {
         let descriptor = self.descriptor(shape);
         Ok(match self {
-            Self::F16 => builder.constant_from_slice(&descriptor, &to_f16(values))?,
+            Self::F16 | Self::W8 => builder.constant_from_slice(&descriptor, &to_f16(values))?,
             Self::F32 => builder.constant_from_slice(&descriptor, values)?,
         })
     }
 
+    /// An expert weight. `scales` has the rank of `shape`, with 1 along the inputs of the
+    /// matrix: the 8-bit form has one scale for the rest, which is one per output.
+    fn weight(
+        self,
+        builder: &mut MLGraphBuilder,
+        shape: &[usize],
+        scales: &[usize],
+        values: &[f32],
+    ) -> Result<MLOperand> {
+        if self != Self::W8 {
+            return self.constant(builder, shape, values);
+        }
+        let (stored, scale) = quantize(shape, scales, values);
+        dequantized(builder, self, shape, scales, stored, &scale)
+    }
+
     /// Writes `values` in this type and returns the bytes that crossed.
-    fn write(self, context: &mut MLContext, tensor: &MLTensor, values: &[f32]) -> Result<usize> {
+    pub fn write(
+        self,
+        context: &mut MLContext,
+        tensor: &MLTensor,
+        values: &[f32],
+    ) -> Result<usize> {
         Ok(match self {
-            Self::F16 => {
+            Self::F16 | Self::W8 => {
                 let values = to_f16(values);
                 context.write_tensor(tensor, &values)?;
                 size_of_val(values.as_slice())
@@ -258,14 +296,14 @@ impl Precision {
     }
 
     /// Reads `len` values of this type; returns them widened and the bytes that crossed.
-    fn read(
+    pub fn read(
         self,
         context: &mut MLContext,
         tensor: &MLTensor,
         len: usize,
     ) -> Result<(Vec<f32>, usize)> {
         Ok(match self {
-            Self::F16 => {
+            Self::F16 | Self::W8 => {
                 let mut values = vec![half::f16::ZERO; len];
                 context.read_tensor(tensor, &mut values)?;
                 (values.to_f32_vec(), size_of_val(values.as_slice()))
@@ -280,18 +318,88 @@ impl Precision {
     }
 }
 
+/// `scale * stored` as a constant expression, which CoreML keeps in 8 bits.
+pub fn dequantized(
+    builder: &mut MLGraphBuilder,
+    precision: Precision,
+    shape: &[usize],
+    scales: &[usize],
+    stored: Vec<i8>,
+    scale: &[f32],
+) -> Result<MLOperand> {
+    let shape = shape.iter().map(|&d| d as u64).collect();
+    let descriptor = MLOperandDescriptor::new(MLOperandDataType::Int8, shape);
+    let stored = builder.constant_from_vec(&descriptor, stored)?;
+    let scale = precision.constant(builder, scales, scale)?;
+    Ok(builder.dequantize_linear(stored, scale)?)
+}
+
 fn to_f16(values: &[f32]) -> Vec<half::f16> {
     Vec::from_f32_slice(values)
 }
 
-fn dims(shape: &[usize]) -> Vec<MLDimension> {
+/// Rounds to `scale * int8` with one symmetric scale per element of `scales`, whose
+/// dimensions are those of `shape` or 1. The largest magnitude of a scale maps to 127, so
+/// values that already are such products come back unchanged. The scales are float16 values.
+pub fn quantize(shape: &[usize], scales: &[usize], values: &[f32]) -> (Vec<i8>, Vec<f32>) {
+    // The position of an element's scale, walking the elements in order.
+    let mut index = vec![0usize; shape.len()];
+    let mut positions = Vec::with_capacity(values.len());
+    for _ in 0..values.len() {
+        let at = index.iter().zip(scales).fold(0, |at, (&i, &count)| {
+            at * count + if count == 1 { 0 } else { i }
+        });
+        positions.push(at);
+        for (axis, i) in index.iter_mut().enumerate().rev() {
+            *i += 1;
+            if *i < shape[axis] {
+                break;
+            }
+            *i = 0;
+        }
+    }
+    let mut scale = vec![0.0f32; scales.iter().product()];
+    for (&at, value) in positions.iter().zip(values) {
+        scale[at] = scale[at].max(value.abs());
+    }
+    for value in &mut scale {
+        *value = half::f16::from_f32(value.max(1e-4) / 127.0).to_f32();
+    }
+    let stored = positions
+        .iter()
+        .zip(values)
+        .map(|(&at, value)| (value / scale[at]).round().clamp(-127.0, 127.0) as i8)
+        .collect();
+    (stored, scale)
+}
+
+/// The layer whose expert weights are exactly what [`Precision::W8`] stores.
+pub fn rounded_to_int8(layer: &MoeLayer) -> MoeLayer {
+    let (e, d, h) = (layer.experts, layer.dim, layer.hidden);
+    let round = |values: &[f32], [inputs, outputs]: [usize; 2]| {
+        let (stored, scale) = quantize(&[e, inputs, outputs], &[e, 1, outputs], values);
+        stored
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| f32::from(v) * scale[i / (inputs * outputs) * outputs + i % outputs])
+            .collect()
+    };
+    MoeLayer {
+        gate: round(&layer.gate, [d, h]),
+        up: round(&layer.up, [d, h]),
+        down: round(&layer.down, [h, d]),
+        ..layer.clone()
+    }
+}
+
+pub fn dims(shape: &[usize]) -> Vec<MLDimension> {
     shape
         .iter()
         .map(|&d| MLDimension::Static(d as u32))
         .collect()
 }
 
-fn tensor(
+pub fn tensor(
     context: &mut MLContext,
     data_type: MLOperandDataType,
     shape: &[usize],
@@ -317,7 +425,7 @@ fn router(
     x: MLOperand,
 ) -> Result<(MLOperand, MLOperand)> {
     let x = match precision {
-        Precision::F16 => builder.cast(x, MLOperandDataType::Float32)?,
+        Precision::F16 | Precision::W8 => builder.cast(x, MLOperandDataType::Float32)?,
         Precision::F32 => x,
     };
     let weights = Precision::F32.constant(builder, &[layer.dim, layer.experts], &layer.router)?;
@@ -348,7 +456,7 @@ fn router(
         }
     };
     Ok(match precision {
-        Precision::F16 => (ids, builder.cast(weights, MLOperandDataType::Float16)?),
+        Precision::F16 | Precision::W8 => (ids, builder.cast(weights, MLOperandDataType::Float16)?),
         Precision::F32 => (ids, weights),
     })
 }
@@ -382,9 +490,9 @@ fn expert_constants(
 ) -> Result<ExpertConstants> {
     let (e, d, h) = (layer.experts, layer.dim, layer.hidden);
     Ok(ExpertConstants {
-        gate: precision.constant(builder, &[e, d, h], &layer.gate)?,
-        up: precision.constant(builder, &[e, d, h], &layer.up)?,
-        down: precision.constant(builder, &[e, h, d], &layer.down)?,
+        gate: precision.weight(builder, &[e, d, h], &[e, 1, h], &layer.gate)?,
+        up: precision.weight(builder, &[e, d, h], &[e, 1, h], &layer.up)?,
+        down: precision.weight(builder, &[e, h, d], &[e, 1, d], &layer.down)?,
     })
 }
 
@@ -589,7 +697,50 @@ impl<'context> DenseConv<'context> {
             layer,
             tokens,
             |builder, x, ids, weights| {
-                dense_conv_body(builder, precision, layer, tokens, x, ids, weights)
+                let filter = |builder: &mut MLGraphBuilder, part, first, count| {
+                    dense_filter(builder, precision, layer, part, first, count)
+                };
+                dense_conv_body(builder, precision, layer, tokens, [x, ids, weights], filter)
+            },
+        )
+        .context("building the dense-conv graph")?;
+        Ok(Self {
+            inner,
+            experts: layer.experts,
+        })
+    }
+
+    /// The same graph with 8-bit filters that `filter(part, first, count)` hands out as stored:
+    /// `[count * outputs, inputs]` bytes of the experts from `first`, and one scale per row.
+    /// `layer` gives the sizes and the router; its expert weights are not read.
+    #[allow(dead_code)] // Used by moe_granite, which shares this file.
+    pub fn from_rows(
+        context: &mut MLContext<'context>,
+        layer: &MoeLayer,
+        tokens: usize,
+        rows: impl Fn(Part, usize, usize) -> (Vec<i8>, Vec<f32>),
+    ) -> Result<Self> {
+        let precision = Precision::W8;
+        let inner = SingleGraph::build(
+            context,
+            precision,
+            layer,
+            tokens,
+            |builder, x, ids, weights| {
+                let filter = |builder: &mut MLGraphBuilder, part: Part, first, count| {
+                    let [inputs, outputs] = part.shape(layer);
+                    let (stored, scales) = rows(part, first, count);
+                    let shape = [count * outputs, inputs, 1, 1];
+                    dequantized(
+                        builder,
+                        precision,
+                        &shape,
+                        &[shape[0], 1, 1, 1],
+                        stored,
+                        &scales,
+                    )
+                };
+                dense_conv_body(builder, precision, layer, tokens, [x, ids, weights], filter)
             },
         )
         .context("building the dense-conv graph")?;
@@ -600,14 +751,59 @@ impl<'context> DenseConv<'context> {
     }
 }
 
+/// One of the three matrices of every expert.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    Gate,
+    Up,
+    Down,
+}
+
+impl Part {
+    /// `[inputs, outputs]` of one expert's matrix.
+    fn shape(self, layer: &MoeLayer) -> [usize; 2] {
+        match self {
+            Self::Gate | Self::Up => [layer.dim, layer.hidden],
+            Self::Down => [layer.hidden, layer.dim],
+        }
+    }
+}
+
+/// `[experts, inputs, outputs]` to filters `[experts * outputs, inputs, 1, 1]`.
+fn dense_filter(
+    builder: &mut MLGraphBuilder,
+    precision: Precision,
+    layer: &MoeLayer,
+    part: Part,
+    first: usize,
+    count: usize,
+) -> Result<MLOperand> {
+    let [inputs, outputs] = part.shape(layer);
+    let values = match part {
+        Part::Gate => &layer.gate,
+        Part::Up => &layer.up,
+        Part::Down => &layer.down,
+    };
+    let values = &values[first * inputs * outputs..][..count * inputs * outputs];
+    let mut filter = vec![0.0; values.len()];
+    for (expert, values) in values.chunks_exact(inputs * outputs).enumerate() {
+        for (input, row) in values.chunks_exact(outputs).enumerate() {
+            for (output, &value) in row.iter().enumerate() {
+                filter[(expert * outputs + output) * inputs + input] = value;
+            }
+        }
+    }
+    let shape = [count * outputs, inputs, 1, 1];
+    precision.weight(builder, &shape, &[shape[0], 1, 1, 1], &filter)
+}
+
 fn dense_conv_body(
     builder: &mut MLGraphBuilder,
     precision: Precision,
     layer: &MoeLayer,
     tokens: usize,
-    x: MLOperand,
-    ids: MLOperand,
-    weights: MLOperand,
+    [x, ids, weights]: [MLOperand; 3],
+    filter: impl Fn(&mut MLGraphBuilder, Part, usize, usize) -> Result<MLOperand>,
 ) -> Result<MLOperand> {
     let (dim, hidden, experts) = (layer.dim, layer.hidden, layer.experts);
     let zeros = vec![0.0; tokens * experts];
@@ -625,23 +821,9 @@ fn dense_conv_body(
     let mut total = None;
     for first in (0..experts).step_by(block) {
         let count = block.min(experts - first);
-        // `[experts, inputs, outputs]` to filters `[experts * outputs, inputs, 1, 1]`.
-        let filter =
-            |builder: &mut MLGraphBuilder, values: &[f32], [inputs, outputs]: [usize; 2]| {
-                let values = &values[first * inputs * outputs..][..count * inputs * outputs];
-                let mut filter = vec![0.0; values.len()];
-                for (expert, values) in values.chunks_exact(inputs * outputs).enumerate() {
-                    for (input, row) in values.chunks_exact(outputs).enumerate() {
-                        for (output, &value) in row.iter().enumerate() {
-                            filter[(expert * outputs + output) * inputs + input] = value;
-                        }
-                    }
-                }
-                precision.constant(builder, &[count * outputs, inputs, 1, 1], &filter)
-            };
-        let gate = filter(builder, &layer.gate, [dim, hidden])?;
-        let up = filter(builder, &layer.up, [dim, hidden])?;
-        let down = filter(builder, &layer.down, [hidden, dim])?;
+        let gate = filter(builder, Part::Gate, first, count)?;
+        let up = filter(builder, Part::Up, first, count)?;
+        let down = filter(builder, Part::Down, first, count)?;
         let gated = builder.conv2d(columns, gate)?;
         let sigmoid = builder.sigmoid(gated)?;
         let silu = builder.mul(gated, sigmoid)?;
@@ -729,7 +911,8 @@ impl<'context> Ideal<'context> {
             |builder, x, _, weights| {
                 let block = experts * dim * hidden;
                 let constant = |builder: &mut MLGraphBuilder, values: &[f32], shape: [usize; 3]| {
-                    precision.constant(builder, &shape, &values[..block])
+                    let scales = [shape[0], 1, shape[2]];
+                    precision.weight(builder, &shape, &scales, &values[..block])
                 };
                 let gate = constant(builder, &layer.gate, [experts, dim, hidden])?;
                 let up = constant(builder, &layer.up, [experts, dim, hidden])?;

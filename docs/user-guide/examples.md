@@ -198,7 +198,8 @@ make test-moe-benchmark
 
 `--device cpu|gpu|npu` sets the WebNN hints. `--precision auto|f16|f32` is the type of the
 graphs, their inputs and their outputs: `auto` takes float16 on CoreML, MIGraphX, TensorRT-RTX
-and every GPU or NPU, and float32 elsewhere. Each type has its own error limits, listed in the
+and every GPU or NPU, and float32 elsewhere. `w8` is float16 with weights that stay 8-bit
+constants in the graph, one scale per output row. Each type has its own error limits, listed in the
 report. [Mixture of experts on devices](moe-on-devices.md) has the commands for a Mac, an
 iPhone, MIGraphX and TensorRT-RTX.
 
@@ -239,6 +240,16 @@ Each prompt after the first is a further user turn of one conversation. The firs
 traced block by block; later turns are checked on their token ids, and the decoder keeps the
 keys and values of the token prefix it has already seen.
 
+`--generate graph-decoder` (with `--weights mapped` and 8-bit weights) runs whole layers in
+graphs instead, `--chunk-layers` of them in each: attention, the key/value cache, the router and
+every expert. The host writes the embeddings, reads the logits and does nothing between layers. The
+operators are those the Neural Engine runs: 1x1 convolutions on 8-bit weights, and a router that
+compares every pair of scores, because Core ML runs `topK` on the CPU. Every expert is evaluated for
+every token. A pass takes up to `--graph-tokens` tokens (8), which costs the same as one token
+there. `--compare` checks every graph against the kernel, `--plan` reports where Core ML places the
+first one, and `--sustain SECONDS` keeps generating to show the speed of a warm device. `graph-dense-conv`
+on mapped 8-bit weights runs only the MoE blocks that way and leaves attention to the host.
+
 Router logits of a real model come close to ties at the selection edge, and the draft leaves
 tie order to the implementation. A token whose expert set differs from the trace is counted
 with its selection margin: below the near-tie margin it is reported, not failed. The summary
@@ -254,8 +265,9 @@ needs both.
 - `f32` (default) widens every tensor to float32, which the graph strategies need for their
   constants. The process then holds the whole model as float32.
 - `mapped` leaves the checkpoint as stored in a read-only file mapping and runs a routed
-  kernel directly on it (`--replay kernel --generate kernel` only). Nothing is converted or
-  copied at load; the process allocates activations and the key/value cache.
+  kernel directly on it (`--replay kernel`, `--generate kernel`). Nothing is converted or
+  copied at load; the process allocates activations and the key/value cache. With 8-bit weights
+  `--generate graph-dense-conv` and `graph-decoder` put the stored bytes into graph constants.
 
 `--write-int8 DIR` stores the checkpoint with 8-bit weights, one float32 scale per output row;
 routers and norms keep their type. Rounded weights do not reproduce the float32 trace, so with
@@ -267,7 +279,9 @@ Memory is sampled after the load and at the first and last token of every turn: 
 bytes, private bytes (anonymous memory on Linux, the physical footprint on Apple platforms)
 and the peak. On Linux the peak restarts at every sample, so each one covers its own phase;
 on Apple platforms it is the lifetime peak. Touched pages of the mapping count as resident
-but not as private.
+but not as private. On Apple platforms each turn also has the processor time and energy per token
+(`decode_per_token`) and the memory the Neural Engine holds for the process (`neural_bytes`), which
+is not part of the footprint.
 
 `scripts/moe_granite_quantization_sweep.py <model-dir> <out.json> <new-tokens>` rounds the
 expert, attention, embedding and router weights to float16 or to integers per row or per

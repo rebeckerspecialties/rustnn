@@ -494,6 +494,10 @@ Rules and consequences:
   be supplied through the pair. Only one state set exists per graph.
 - `CoremlLoadDiagnostics::carried_state_pairs` lists the pairs the model carries, so an
   application can report how many of its inputs became states.
+- A state can move a graph off the Neural Engine. Core ML planned the decoder layers of
+  `examples/moe_granite`, which write the whole cache back in every pass, for the CPU when the
+  cache was a state, and for the Neural Engine when it was an input and an output
+  (macOS 27.3.1). Compare the [compute plans](#selection-and-devices) of both forms.
 - A state belongs to one MLProgram. A graph whose lowering needs Pipeline children (the
   rounding boundaries of [Float16 precision](#float16-precision)) cannot carry state, and
   building it with pairs is an error.

@@ -47,6 +47,7 @@ use safetensors::{Dtype, SafeTensors, tensor::TensorView};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+mod decoder;
 #[path = "../moe_routed_layer/device.rs"]
 mod device;
 mod int8;
@@ -61,7 +62,8 @@ mod kernels;
 #[path = "../moe_routed_layer/model.rs"]
 mod model;
 
-use graphs::{Meter, Precision, Strategy, Target};
+use device::Usage;
+use graphs::{DenseConv, Meter, Part, Precision, Strategy, Target};
 use model::{MoeLayer, RouterNorm, Routing, silu};
 
 /// Router-logit gap under which a different selection is a tie-order difference.
@@ -72,6 +74,8 @@ const TOLERANCE: f32 = 2e-3;
 const NEAR_TIE_F16: f32 = 2e-2;
 const TOLERANCE_F16: f32 = 2e-2;
 const KERNEL: &str = "kernel";
+const DENSE_CONV: &str = "graph-dense-conv";
+const DECODER: &str = "graph-decoder";
 
 #[derive(Parser, Debug, Clone)]
 #[command(about = "GraniteMoe checkpoint through the routed MoE strategies")]
@@ -96,6 +100,8 @@ struct Args {
     #[arg(long, default_value_t = 0)]
     replay_layers: usize,
     /// Strategy that runs the MoE blocks during generation, or `none` to skip it.
+    /// `graph-decoder` runs whole layers in graphs, attention and the key/value cache included,
+    /// on mapped 8-bit weights.
     #[arg(long, default_value = KERNEL)]
     generate: String,
     /// Bucket slots per expert of the split strategy, as a multiple of the balanced load.
@@ -105,7 +111,8 @@ struct Args {
     #[arg(long, default_value_t = 0)]
     scratch_rows: usize,
     /// `f32` widens every weight to float32 (needed by the graph strategies); `mapped`
-    /// computes on the stored weights in the file mapping with the routed kernel only.
+    /// computes on the stored weights in the file mapping, with the routed kernel or, for
+    /// 8-bit weights, with `graph-dense-conv`.
     #[arg(long, default_value = "f32")]
     weights: String,
     /// Build the graph of each layer's decode step once and keep it. Needs the memory of
@@ -116,6 +123,32 @@ struct Args {
     /// the prompt uses the decode graphs too, so `--keep-graphs` builds one graph per layer.
     #[arg(long, default_value_t = 0)]
     prefill_chunk: usize,
+    /// Layers per graph of `graph-decoder`.
+    #[arg(long, default_value_t = 6)]
+    chunk_layers: usize,
+    /// Let the backend carry the cache of `graph-decoder` inside the model where it can, instead
+    /// of swapping two tensors per cache between passes. Core ML then runs the graphs on the CPU.
+    #[arg(long)]
+    carry_cache: bool,
+    /// After the conversation, generate the first answer again and again for this many seconds and
+    /// report each round: speed once the device is warm, or beside other work.
+    #[arg(long, default_value_t = 0.0)]
+    sustain: f64,
+    /// Before generating with `graph-decoder`, run each of its graphs on the kernel's activations
+    /// for the first prompt tokens and report the error of what its layers add.
+    #[arg(long)]
+    compare: bool,
+    /// Build the first graph of `graph-decoder` and the one for the logits, report where Core ML
+    /// plans to run them, and stop.
+    #[arg(long)]
+    plan: bool,
+    /// Positions of the key/value cache of `graph-decoder`.
+    #[arg(long, default_value_t = 512)]
+    context: usize,
+    /// Tokens per dispatch of `graph-decoder`, and of `graph-dense-conv` on mapped weights. The prompt and the decode
+    /// steps share one graph per layer; unused rows are padding.
+    #[arg(long, default_value_t = 8)]
+    graph_tokens: usize,
     /// Threads of the mapped kernel and the host attention; 0 uses 2 on iOS and all cores
     /// elsewhere. The result does not depend on it.
     #[arg(long, default_value_t = 0)]
@@ -963,6 +996,10 @@ struct MoeRun {
 struct Runner {
     // Dropped before the context they were built on.
     decode_graphs: BTreeMap<(usize, String), Box<dyn Strategy>>,
+    /// `graph-dense-conv` on mapped weights, by layer: built once, `--graph-tokens` wide.
+    mapped_graphs: BTreeMap<usize, DenseConv<'static>>,
+    /// The whole decoder for `graph-decoder`.
+    decoder: Option<decoder::GraphDecoder>,
     context: MLContext<'static>,
     precision: Precision,
 }
@@ -971,7 +1008,7 @@ impl Runner {
     /// Near-tie margin and output tolerance of a strategy; the kernels compute in float32,
     /// or in float16 on 8-bit weights that are not compared with the trace.
     fn limits(&self, strategy: &str) -> (f32, f32) {
-        if strategy != KERNEL && self.precision == Precision::F16 {
+        if strategy != KERNEL && self.precision != Precision::F32 {
             (NEAR_TIE_F16, TOLERANCE_F16)
         } else {
             (NEAR_TIE, TOLERANCE)
@@ -989,10 +1026,13 @@ fn run_moe(
 ) -> Result<MoeRun> {
     let layer = match moe {
         Moe::Dense(layer) => layer,
+        Moe::Mapped(mapped) if strategy == DENSE_CONV => {
+            return run_mapped_graph(args, runner, layer_index, mapped, x);
+        }
         Moe::Mapped(mapped) => {
             ensure!(
                 strategy == KERNEL,
-                "--weights mapped runs the mapped kernel only, not {strategy}"
+                "--weights mapped runs the mapped kernel or {DENSE_CONV}, not {strategy}"
             );
             let start = Instant::now();
             let scratch = match args.scratch_rows {
@@ -1073,6 +1113,112 @@ fn run_moe(
         passes: counters.passes,
         weight_bytes_materialized_if_copied: counters.weight_bytes_materialized_if_copied,
     })
+}
+
+/// Builds the graph of one mapped layer from the 8-bit rows as they are stored.
+fn mapped_graph(
+    args: &Args,
+    runner: &mut Runner,
+    mapped: &MappedMoe,
+) -> Result<DenseConv<'static>> {
+    let (
+        Matrix::I8 {
+            weights: input,
+            scales: input_scales,
+        },
+        Matrix::I8 {
+            weights: output,
+            scales: output_scales,
+        },
+    ) = (&mapped.input, &mapped.output)
+    else {
+        bail!("{DENSE_CONV} on mapped weights needs 8-bit weights; see --write-int8");
+    };
+    let (experts, dim, hidden) = (mapped.experts, mapped.dim, mapped.hidden);
+    let mut router = vec![0.0; dim * experts];
+    for expert in 0..experts {
+        for (d, weight) in mapped.router.row(expert, dim).into_iter().enumerate() {
+            router[d * experts + expert] = weight;
+        }
+    }
+    let layer = MoeLayer {
+        dim,
+        hidden,
+        experts,
+        k: mapped.k,
+        norm: RouterNorm::SoftmaxOverTopK,
+        router,
+        gate: Vec::new(),
+        up: Vec::new(),
+        down: Vec::new(),
+    };
+    // Rows of the parts within an expert: `input` holds the gate rows, then the up rows.
+    let rows = |part: Part, first: usize, count: usize| {
+        let (weights, scales, columns, stride, skip, taken) = match part {
+            Part::Gate => (input, input_scales, dim, 2 * hidden, 0, hidden),
+            Part::Up => (input, input_scales, dim, 2 * hidden, hidden, hidden),
+            Part::Down => (output, output_scales, hidden, dim, 0, dim),
+        };
+        let mut stored = Vec::with_capacity(count * taken * columns);
+        let mut row_scales = Vec::with_capacity(count * taken);
+        for expert in first..first + count {
+            let begin = expert * stride + skip;
+            let bytes = &weights[begin * columns..][..taken * columns];
+            stored.extend(bytes.iter().map(|&b| b as i8));
+            row_scales.extend(scales[begin * 4..][..taken * 4].chunks_exact(4).map(le_f32));
+        }
+        (stored, row_scales)
+    };
+    DenseConv::from_rows(&mut runner.context, &layer, args.graph_tokens, rows)
+}
+
+/// Runs `graph-dense-conv` over `x` in dispatches of `--graph-tokens` rows.
+fn run_mapped_graph(
+    args: &Args,
+    runner: &mut Runner,
+    layer_index: usize,
+    mapped: &MappedMoe,
+    x: &[f32],
+) -> Result<MoeRun> {
+    let start = Instant::now();
+    let mut graph = match runner.mapped_graphs.remove(&layer_index) {
+        Some(graph) => graph,
+        None => mapped_graph(args, runner, mapped)?,
+    };
+    let build_us = start.elapsed().as_secs_f64() * 1e6;
+    let mut run = MoeRun {
+        y: Vec::with_capacity(x.len()),
+        routing: Routing {
+            k: mapped.k,
+            ids: Vec::new(),
+            weights: Vec::new(),
+        },
+        build_us,
+        step_us: 0.0,
+        meter: Meter::default(),
+        experts_executed: mapped.experts,
+        rows_computed: 0,
+        passes: 0,
+        weight_bytes_materialized_if_copied: 0,
+    };
+    for rows in x.chunks(args.graph_tokens * mapped.dim) {
+        let tokens = rows.len() / mapped.dim;
+        let mut padded = rows.to_vec();
+        padded.resize(args.graph_tokens * mapped.dim, 0.0);
+        let start = Instant::now();
+        let y = graph.step(&mut runner.context, &padded, &mut run.meter)?;
+        run.step_us += start.elapsed().as_secs_f64() * 1e6;
+        let routing = graph.routing(&mut runner.context)?;
+        run.y.extend_from_slice(&y[..rows.len()]);
+        run.routing.ids.extend(&routing.ids[..tokens * mapped.k]);
+        run.routing
+            .weights
+            .extend(&routing.weights[..tokens * mapped.k]);
+        run.rows_computed += mapped.experts * args.graph_tokens;
+        run.passes += 1;
+    }
+    runner.mapped_graphs.insert(layer_index, graph);
+    Ok(run)
 }
 
 /// Reference values of one MoE block from the trace.
@@ -1390,16 +1536,40 @@ struct Turn {
     memory_first_token: Memory,
     /// Memory when the last token is known; its peak covers the decode steps.
     memory_last_token: Memory,
+    /// Processor time and energy per decode step.
+    decode_per_token: Value,
+    /// Counters when the last token is known, with the Neural Engine's share of the memory.
+    usage_last_token: Usage,
     /// Key and value bytes held at the end of the turn; what a state round trip through
     /// the host would move per step.
     kv_cache_bytes: usize,
+}
+
+/// One more generation of the first answer, with `--sustain`.
+#[derive(Serialize, Debug, Clone)]
+struct Round {
+    /// Start, from the end of the conversation.
+    seconds: f64,
+    ms_per_token: f64,
+    /// Processor time and energy.
+    per_token: Value,
+    /// The answer was the one of the conversation.
+    same_tokens: bool,
 }
 
 #[derive(Serialize, Debug, Clone)]
 struct Generation {
     strategy: String,
     tokens_match: bool,
+    /// Building or loading the graphs of the mapped layers, before the first turn.
+    graph_build_seconds: f64,
+    /// Relative error of what the layers of each `graph-decoder` graph add, with `--compare`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    graph_errors: Vec<f32>,
+    usage_after_build: Usage,
     turns: Vec<Turn>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    rounds: Vec<Round>,
     /// Largest absolute next-token logit difference from the trace, per step of turn 0.
     logit_max_abs_error: Vec<f32>,
     /// Key and value bytes appended per decode step across all layers.
@@ -1414,6 +1584,8 @@ struct Decoder<'m> {
     caches: Vec<KvCache>,
     /// Tokens whose keys and values are cached, in order.
     cached: Vec<i32>,
+    /// Collects the activations before every layer and after the last one.
+    trail: Option<Vec<Vec<f32>>>,
 }
 
 impl Decoder<'_> {
@@ -1446,7 +1618,15 @@ impl Decoder<'_> {
             .flat_map(|&token| self.model.embed.row(token as usize, dim))
             .map(|v| v * config.embedding_multiplier)
             .collect();
+        if let Some(graphs) = &mut runner.decoder {
+            let logits = graphs.forward(&mut runner.context, config, &hidden, self.cached.len())?;
+            self.cached.extend_from_slice(tokens);
+            return Ok(logits);
+        }
         for (index, layer) in self.model.layers.iter().enumerate() {
+            if let Some(trail) = &mut self.trail {
+                trail.push(hidden.clone());
+            }
             let normed = rms_norm(&hidden, &layer.input_norm, config.rms_norm_eps);
             let attended = attention(
                 config,
@@ -1474,6 +1654,9 @@ impl Decoder<'_> {
             for (h, m) in hidden.iter_mut().zip(&run.y) {
                 *h += m * config.residual_multiplier;
             }
+        }
+        if let Some(trail) = &mut self.trail {
+            trail.push(hidden.clone());
         }
         self.cached.extend_from_slice(tokens);
         let last = rms_norm(
@@ -1520,6 +1703,30 @@ fn bytes_of_byte_level<'a>(tokens: impl Iterator<Item = &'a str>) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+/// Errors of the graphs of `graph-decoder` against the kernel on the first prompt tokens.
+fn compare_graphs(
+    args: &Args,
+    runner: &mut Runner,
+    model: &Granite,
+    prompt: &[i32],
+) -> Result<Vec<f32>> {
+    let mut graphs = runner.decoder.take().context("no decoder graphs")?;
+    let mut host = Decoder {
+        model,
+        caches: model.layers.iter().map(|_| KvCache::default()).collect(),
+        cached: Vec::new(),
+        trail: Some(Vec::new()),
+    };
+    let tokens = &prompt[..args.graph_tokens.min(prompt.len())];
+    let mut summary = Summary::new(KERNEL, "compare");
+    host.forward(args, runner, KERNEL, tokens, None, &mut summary)?;
+    let trail = host.trail.take().unwrap_or_default();
+    let config = &model.config;
+    let errors = graphs.compare(&mut runner.context, config, args.chunk_layers, &trail);
+    runner.decoder = Some(graphs);
+    errors
+}
+
 fn generate(
     args: &Args,
     model_dir: &Path,
@@ -1533,6 +1740,7 @@ fn generate(
         model,
         caches: model.layers.iter().map(|_| KvCache::default()).collect(),
         cached: Vec::new(),
+        trail: None,
     };
     let kv_row = 2
         * size_of::<f32>()
@@ -1543,6 +1751,36 @@ fn generate(
     let mut decode = Summary::new(strategy, "generate-decode");
     let mut logit_errors = Vec::new();
     let mut turns = Vec::new();
+    let start = Instant::now();
+    let mut graph_errors = Vec::new();
+    if strategy == DECODER {
+        runner.decoder = Some(decoder::GraphDecoder::new(
+            &mut runner.context,
+            model,
+            args.chunk_layers,
+            args.graph_tokens,
+            args.context,
+            |layers| eprintln!("{layers} layers: {:?}", Usage::now()),
+        )?);
+        if args.compare {
+            graph_errors = compare_graphs(args, runner, model, &trace.turns[0].0)?;
+            println!("error of each graph: {graph_errors:.4?}");
+        }
+    }
+    if strategy == DENSE_CONV {
+        for (index, layer) in model.layers.iter().enumerate() {
+            if let Moe::Mapped(mapped) = &layer.moe
+                && !runner.mapped_graphs.contains_key(&index)
+            {
+                let graph = mapped_graph(args, runner, mapped)
+                    .with_context(|| format!("MoE block of layer {index}"))?;
+                runner.mapped_graphs.insert(index, graph);
+                eprintln!("layer {index}: {:?}", Usage::now());
+            }
+        }
+    }
+    let graph_build_seconds = start.elapsed().as_secs_f64();
+    let usage_after_build = Usage::now();
     sample_memory();
     for (turn, (prompt, expected_ids)) in trace.turns.iter().enumerate() {
         // Only the first turn has per-block and per-step reference values.
@@ -1569,6 +1807,7 @@ fn generate(
         }
         let first_token_wall_ms = start.elapsed().as_secs_f64() * 1e3;
         let memory_first_token = sample_memory();
+        let before_decode = Usage::now();
         let start = Instant::now();
         for step in 0..expected_ids.len() {
             // Once a token differs the inputs differ too, and the trace says nothing more.
@@ -1593,6 +1832,8 @@ fn generate(
             }
         }
         let decode_steps = expected_ids.len().saturating_sub(1).max(1);
+        let decode_ms = start.elapsed().as_secs_f64() * 1e3;
+        let usage_last_token = Usage::now();
         let report = Turn {
             prompt_tokens: prompt.len(),
             reused_tokens: reused,
@@ -1606,7 +1847,9 @@ fn generate(
             generated_ids: generated,
             reference_ids: expected_ids.clone(),
             first_token_wall_ms,
-            decode_wall_ms_per_token: start.elapsed().as_secs_f64() * 1e3 / decode_steps as f64,
+            decode_wall_ms_per_token: decode_ms / decode_steps as f64,
+            decode_per_token: usage_last_token.per_step(&before_decode, decode_steps),
+            usage_last_token,
             memory_first_token,
             memory_last_token: sample_memory(),
             kv_cache_bytes: kv_row * decoder.cached.len(),
@@ -1619,10 +1862,41 @@ fn generate(
         );
         turns.push(report);
     }
+    let mut rounds = Vec::new();
+    let sustain = Instant::now();
+    while sustain.elapsed().as_secs_f64() < args.sustain {
+        let prompt = &trace.turns[0].0;
+        if rounds.is_empty() {
+            // The conversation went on after this prompt. Later rounds find it in the cache.
+            decoder.truncate(0);
+            decoder.forward(args, runner, strategy, prompt, None, &mut prefill)?;
+        }
+        let answer = &turns[0].generated_ids;
+        decoder.truncate(prompt.len());
+        let (seconds, before, start) = (sustain.elapsed(), Usage::now(), Instant::now());
+        let mut token = answer[0];
+        let mut same = true;
+        for expected in &answer[1..] {
+            let logits = decoder.forward(args, runner, strategy, &[token], None, &mut decode)?;
+            token = argmax(&logits) as i32;
+            same &= token == *expected;
+        }
+        let steps = answer.len().saturating_sub(1).max(1);
+        rounds.push(Round {
+            seconds: seconds.as_secs_f64(),
+            ms_per_token: start.elapsed().as_secs_f64() * 1e3 / steps as f64,
+            per_token: Usage::now().per_step(&before, steps),
+            same_tokens: same,
+        });
+    }
     Ok(Generation {
         strategy: strategy.to_string(),
         tokens_match: turns.iter().all(|turn| turn.tokens_match),
+        graph_build_seconds,
+        graph_errors,
+        usage_after_build,
         turns,
+        rounds,
         logit_max_abs_error: logit_errors,
         kv_append_bytes_per_step: kv_row,
         prefill,
@@ -1707,9 +1981,18 @@ fn run(args: &Args) -> Result<Value> {
     let trace_path = args.trace.as_ref().context("--trace is required")?;
     let trace_file = FileMap::open(&device::input_path(trace_path))?;
     let trace = Trace::open(trace_file.bytes(), &model.config)?;
-    let context = args.target.create_context()?;
+    let mut target = args.target.clone();
+    target.carry_state = args.generate == DECODER && args.carry_cache;
+    let context = target.create_context()?;
+    if args.plan {
+        let mut context = context;
+        let sizes = (args.chunk_layers, args.graph_tokens, args.context);
+        return Ok(json!({ "plan": decoder::plan(&mut context, &model, sizes)? }));
+    }
     let mut runner = Runner {
         decode_graphs: BTreeMap::new(),
+        mapped_graphs: BTreeMap::new(),
+        decoder: None,
         precision: args.target.precision(&context)?,
         context,
     };

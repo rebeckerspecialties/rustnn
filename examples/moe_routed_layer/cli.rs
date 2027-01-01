@@ -33,6 +33,7 @@ mod graphs;
 mod kernels;
 mod model;
 
+use device::Usage;
 use graphs::{GraphCounters, Meter, Precision, Strategy, Target};
 use kernels::KernelCounters;
 use model::{Fixture, FixtureKind, FixtureShape, MoeLayer, RouterNorm, Routing, max_abs_error};
@@ -63,7 +64,7 @@ impl Limits {
 
     fn of(precision: Precision) -> Self {
         match precision {
-            Precision::F16 => Self::F16,
+            Precision::F16 | Precision::W8 => Self::F16,
             Precision::F32 => Self::F32,
         }
     }
@@ -164,6 +165,10 @@ struct StrategyReport {
     /// Backend-reported I/O counter deltas for one step, when the backend reports any.
     #[serde(skip_serializing_if = "Option::is_none")]
     backend_statistics_per_step: Option<Value>,
+    /// Memory of the process before the graphs of this strategy were built, after, and after
+    /// the last step, with the processor time and energy of one step.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     plan: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -347,6 +352,7 @@ fn kernel_report(
         counters: serde_json::to_value(&counters)?,
         timing,
         backend_statistics_per_step: None,
+        usage: None,
         plan: None,
         failure: verdict.failure,
     })
@@ -359,10 +365,13 @@ fn graph_report(
     fixture: &Fixture,
     reference_routing: &Routing,
     precision: Precision,
+    before_build: Usage,
 ) -> Result<StrategyReport> {
+    let built = Usage::now();
     for _ in 0..args.warmup {
         strategy.step(context, &fixture.x, &mut Meter::default())?;
     }
+    let warm = Usage::now();
     let iterations = args.iterations.max(1);
     let before = coreml_statistics(context);
     let mut samples = Vec::with_capacity(iterations);
@@ -374,6 +383,7 @@ fn graph_report(
         y = strategy.step(context, &fixture.x, &mut meter)?;
         samples.push(start.elapsed().as_secs_f64() * 1e6);
     }
+    let done = Usage::now();
     let after = coreml_statistics(context);
     let routing = strategy.routing(context)?;
     let counters: GraphCounters = strategy.counters();
@@ -401,7 +411,16 @@ fn graph_report(
         counters: serde_json::to_value(&counters)?,
         timing: timing(samples),
         backend_statistics_per_step: statistics_delta(before, after, iterations as u64),
-        plan: args.plan.then(|| graphs::plan(strategy)).flatten(),
+        usage: Some(json!({
+            "before_build": before_build,
+            "after_build": built,
+            "after_run": done,
+            "per_step": done.per_step(&warm, iterations),
+        })),
+        plan: args
+            .plan
+            .then(|| graphs::plan(&strategy.graphs()))
+            .flatten(),
         failure: verdict.failure,
     })
 }
@@ -423,6 +442,7 @@ fn failed(name: &str, kind: &'static str, error: &anyhow::Error) -> StrategyRepo
         counters: Value::Null,
         timing: timing(vec![f64::NAN]),
         backend_statistics_per_step: None,
+        usage: None,
         plan: None,
         failure: Some(format!("{error:#}")),
     }
@@ -442,7 +462,12 @@ fn run_scenario(
         k: args.k,
     };
     let norm = RouterNorm::parse(&args.norm)?;
-    let fixture = Fixture::new(scenario.kind, shape, norm, args.seed)?;
+    let mut fixture = Fixture::new(scenario.kind, shape, norm, args.seed)?;
+    if precision == Precision::W8 {
+        // The rounding belongs to the weights: strategies are judged against the same ones.
+        fixture.layer = graphs::rounded_to_int8(&fixture.layer);
+    }
+    let fixture = fixture;
     let layer = &fixture.layer;
     let reference_routing = layer.route(&fixture.x);
     let margin = layer.selection_margin(&fixture.x);
@@ -486,6 +511,7 @@ fn run_scenario(
         .filter(|name| wanted(name));
     for name in listed.chain(named) {
         // A backend that cannot build or run one strategy is itself a result worth keeping.
+        let before = Usage::now();
         let report = graphs::build(name, context, precision, layer, tokens, bucket).and_then(
             |mut strategy| {
                 graph_report(
@@ -495,6 +521,7 @@ fn run_scenario(
                     &fixture,
                     &reference_routing,
                     precision,
+                    before,
                 )
             },
         );
