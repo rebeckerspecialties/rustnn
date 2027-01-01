@@ -74,7 +74,9 @@ The key covers the graph, every constant, a hash of the ONNX converter and backe
 and the path, size and modification time of the library in `MIGRAPHX_DYLIB_PATH`. An entry
 that MIGraphX no longer accepts is compiled again and replaced. Deleting the directory is
 safe. The key does not identify the GPU, so clear the cache after moving a home directory to
-a machine with a different GPU.
+a machine with a different GPU. Nor does it cover MIGraphX's own environment variables: with
+`MIGRAPHX_DISABLE_MLIR=1`, a program compiled earlier without it is loaded as it is. Set
+`XDG_CACHE_HOME` to another directory to compare such settings.
 
 ## Environment variables
 

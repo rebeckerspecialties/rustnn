@@ -120,7 +120,23 @@ read per layer; the others need none.
 | | NPU | decode | 2.2 / 2.3 | 0.51 / 0.63 | 1.5 / 1.5 | 1.5 / 1.5 | 0.96 / 1.1 | 0.10 / 0.10 |
 | | | prefill 512 | 44.1 / 43.9 | 8.8 / 8.6 | 44.4 / 44.0 | 13.8 / 13.7 | 6.7 / 6.7 | 2.6 / 2.5 |
 
-Skewed routing leaves these times as they are, except for `split`, whose buckets overflow into more
+The same layer with 32 experts and `--precision w8`, where the expert weights stay 8-bit constants:
+
+| Request | Scenario | dense-all | dense-conv | split |
+|---|---|---|---|---|
+| CPU | decode | 0.70 / 0.72 | 1.2 / 1.1 | 0.74 / 0.75 |
+| | prefill 64 | 4.4 / 4.4 | 2.5 (inexact) | 2.0 / 2.0 |
+| GPU | decode | 0.90 / 0.86 | 1.2 / 0.88 | 0.95 / 0.99 |
+| | prefill 64 | 1.3 / 1.4 | 7.0 / 6.0 | 1.0 / 1.0 |
+| NPU | decode | 3.6 / 3.6 | 0.55 / 0.54 | 1.8 / 1.7 |
+| | prefill 64 | 4.6 / 4.6 | 1.1 / 1.2 | 2.2 / 2.1 |
+
+On the CPU and the Neural Engine these weights load from a compiled bundle and stay compressed, which
+makes `dense-conv` on the Neural Engine nine times faster in decode and four times in prefill. On the GPU
+they are decompressed when the graph loads, so the times are those of float16
+([why](../integration/coreml.md#quantized-constant-weights)).
+
+Skewed routing leaves the float16 times as they are, except for `split`, whose buckets overflow into more
 passes: 12 ms on the GPU and 67 ms on the NPU request with 256 experts.
 
 ## 4. iPhone or iPad
@@ -253,6 +269,7 @@ cargo test --features migraphx-runtime --test test_top_k
 make benchmark-moe MOE_BACKEND=migraphx MOE_ARGS="--device gpu --dim 1024 --hidden 512 --experts 32 --k 8 --tokens 64 --json target/moe-migraphx.json"
 make benchmark-moe-granite MOE_BACKEND=migraphx MOE_ARGS="--device gpu --replay-layers 2 --generate none --json target/granite-migraphx-replay.json"
 make benchmark-moe-granite MOE_BACKEND=migraphx MOE_ARGS="--device gpu --replay none --generate graph-gather-matmul --keep-graphs --prefill-chunk 1 --json target/granite-migraphx-tokens.json"
+make benchmark-moe-granite MOE_BACKEND=migraphx MOE_GRANITE_DIR=target/moe-granite/device MOE_ARGS="--weights mapped --device gpu --replay none --generate graph-decoder --json target/granite-migraphx-decoder.json"
 ```
 
 `test_top_k` runs MIGraphX only when `MIGRAPHX_DYLIB_PATH` is set. MIGraphX compiles every
@@ -261,6 +278,44 @@ layer and uses it for the prompt too; without both, every block evaluation compi
 examples turn on the [program cache](../integration/migraphx.md), so a second run loads the
 programs. Results can differ in the last bits between runs; see the limitations there before
 reporting a token difference.
+
+### Reference: Radeon 8060S
+
+2026-12-31, Ryzen AI Max+ 395 with its integrated GPU (gfx1151), Ubuntu 26.04, ROCm 10.2.0, MIGraphX 2.19
+(tag `rocm-10.2`). One routed layer, float16, k = 8, p50 in ms of two processes, every strategy correct:
+
+| Experts, size | Scenario | dense-all | dense-conv | gather | binned | split | Ideal |
+|---|---|---|---|---|---|---|---|
+| 32, 1024 x 512 | decode | 0.50 / 0.50 | 0.78 / 0.78 | 0.38 / 0.37 | 0.44 / 0.44 | 0.56 / 0.56 | 0.10 / 0.09 |
+| | prefill 64 | 0.56 / 0.56 | 0.83 / 0.88 | 26.6 / 26.7 | 3.0 / 3.0 | 0.61 / 0.60 | 0.53 / 0.52 |
+| 256, 256 x 128 | decode | 0.24 / 0.24 | 0.29 / 0.28 | 0.07 / 0.07 | 0.10 / 0.10 | 0.28 / 0.29 | 0.06 / 0.06 |
+| | prefill 512 | 2.0 / 1.9 | 2.9 / 2.9 | 12.1 / 12.1 | 1.7 / 1.7 | 0.71 / 0.73 | 0.34 / 0.35 |
+
+MIGraphX `develop` (2.21, commit 5747f4e) is within 0.1 ms of these times, except for `dense-conv` with 32
+experts, whose decode takes 0.60 ms there.
+
+For one token `gather` is the fastest form. In a prefill it is the slowest, because it copies a weight block
+per token and expert. `binned` avoids the copy and beats `dense-all` with 256 experts, but not with 32.
+
+The Granite model over the three chat turns, at least two processes each, programs from the cache.
+"Reference" is the float32 PyTorch trace:
+
+| Run | Tokens of the three turns | Per token | `private_bytes` |
+|---|---|---|---|
+| `graph-decoder`, 6 layers per graph | turns 1 and 2 equal the reference, turn 3 in some runs | 20 to 23 ms | 3.4 GB |
+| `graph-decoder`, 6 layers per graph, `MIGRAPHX_DISABLE_MLIR=1` | equal the reference | 66 to 67 ms | 3.6 GB |
+| `graph-dense-all`, float16 | equal the reference | 50 to 52 ms | 8.0 GB |
+| `graph-gather-matmul`, float16 | turns 1 and 3 equal, turn 2 for the first 16 of 45 | 49 to 51 ms | 8.0 GB |
+| `graph-gather-matmul`, float32 | equal the reference | 59 to 63 ms | 10.4 to 11.1 GB |
+| CPU kernel on mapped 8-bit weights, `--threads 8` | turns 1 and 2 equal the reference | 19 to 21 ms | 74 MB |
+| CPU kernel, 32 threads (the default here) | turns 1 and 2 equal the reference | 38 to 40 ms | 74 MB |
+
+Whole layers in one graph make the GPU more than twice as fast as one graph per expert block, whose attention
+runs on the host. After 18 new prompt tokens its first token takes 60 to 68 ms, the CPU kernel's 102 to
+181 ms. Fifteen runs of the decoder gave four different third turns: MIGraphX's MLIR kernels do not repeat bit
+for bit ([ROCm/AMDMIGraphX#5734](https://github.com/ROCm/AMDMIGraphX/issues/5734)), and that turn starts at a
+near-tie. Without MLIR five runs gave the same tokens. MIGraphX widens the 8-bit weights to float16 when it
+compiles, so the programs hold 2.7 GB for 1.3 GB of weights.
 
 ## 6. NVIDIA RTX GPU (TensorRT-RTX)
 
