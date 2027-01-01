@@ -35,7 +35,9 @@
 //! constants and tells the lowering, through [`BlockwiseConstants`], to emit it as MIL
 //! `constexpr_blockwise_shift_scale` (iOS 18 operation set). The stored bytes stay int8 or
 //! uint8 in the weights blob and CoreML decompresses them itself. An authored
-//! `dequantizeLinear` is not affected: only the operations synthesized here are marked.
+//! `dequantizeLinear` over such constants takes the same form when its scale has more than
+//! one block along more than one axis, or along one axis without a zero point; the others
+//! stay with `constexpr_affine_dequantize` (see [`BlockwiseConstants::add_authored`]).
 //!
 //! The converter skips this prepass for the exact float16 lowering of a graph that has
 //! float16 operands (see `convert_with_carried_state`): through that lowering's precision
@@ -137,10 +139,114 @@ impl BlockwiseConstants {
             .is_some_and(|&(_, omitted)| omitted)
     }
 
+    /// Adds the authored `dequantizeLinear` operations over stored int8 or uint8 weights
+    /// whose scale `constexpr_blockwise_shift_scale` can express: one scale per block, along
+    /// any number of axes. `elsewhere` tells which of them another compressed constant
+    /// already takes.
+    ///
+    /// Lowered as arithmetic, Core ML evaluates each of them when it compiles or loads the
+    /// model and keeps a float copy of the weight.
+    pub(crate) fn add_authored(
+        &mut self,
+        graph: &GraphInfo,
+        elsewhere: impl Fn(&Operation) -> bool,
+    ) {
+        let mut found: Vec<&Operation> = graph
+            .operations
+            .iter()
+            .filter(|operation| authored(graph, operation) && !elsewhere(operation))
+            .collect();
+        // Any other quantization operation may store a scale or zero point it reads in
+        // another shape, so a constant shared with one stays with the arithmetic.
+        loop {
+            let kept: HashSet<u32> = found.iter().filter_map(|op| op.output_operand()).collect();
+            let shared: HashSet<u32> = graph
+                .operations
+                .iter()
+                .filter(|operation| {
+                    matches!(
+                        operation,
+                        Operation::DequantizeLinear { .. } | Operation::QuantizeLinear { .. }
+                    ) && !operation
+                        .output_operand()
+                        .is_some_and(|output| kept.contains(&output) || self.is_constant(output))
+                })
+                .flat_map(|operation| operation.input_operands().into_iter().skip(1))
+                .collect();
+            let before = found.len();
+            found.retain(|operation| {
+                operation
+                    .input_operands()
+                    .iter()
+                    .skip(1)
+                    .all(|parameter| !shared.contains(parameter))
+            });
+            if found.len() == before {
+                break;
+            }
+        }
+        self.constants
+            .extend(found.iter().filter_map(|op| op.output_operand()));
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
         self.constants.len()
     }
+}
+
+/// Whether `operation` is a `dequantizeLinear` that `constexpr_blockwise_shift_scale`
+/// expresses as it stands: int8 or uint8 data, a finite scale of the data's rank whose
+/// dimensions divide the data's, and a zero point of the data's type and the scale's shape.
+fn authored(graph: &GraphInfo, operation: &Operation) -> bool {
+    let Operation::DequantizeLinear {
+        input,
+        scale,
+        zero_point,
+        ..
+    } = operation
+    else {
+        return false;
+    };
+    let stored = |id: u32| {
+        let operand = graph.operands.get(id as usize)?;
+        (operand.kind == OperandKind::Constant
+            && operand.descriptor.pending_permutation.is_empty())
+        .then_some(())?;
+        let constant = graph.constant_operand_ids_to_handles.get(&id)?;
+        let shape: Option<Vec<u32>> = (operand.descriptor.shape.iter())
+            .map(|dimension| match dimension {
+                Dimension::Static(size) => Some(*size),
+                Dimension::Dynamic(_) => None,
+            })
+            .collect();
+        Some((operand.descriptor.data_type, shape?, &constant.data))
+    };
+    let (Some((data_type, shape, _)), Some((float_type, blocks, values)), Some(output)) =
+        (stored(*input), stored(*scale), operation.output_operand())
+    else {
+        return false;
+    };
+    let output_type = |id: u32| {
+        graph
+            .operands
+            .get(id as usize)
+            .map(|o| o.descriptor.data_type)
+    };
+    matches!(data_type, DataType::Int8 | DataType::Uint8)
+        && !shape.is_empty()
+        && !shape.contains(&0)
+        && is_float(float_type)
+        && output_type(output) == Some(float_type)
+        && !graph.output_operands.contains(&output)
+        && blocks.len() == shape.len()
+        && (blocks.iter().zip(&shape)).all(|(&count, size)| count > 0 && size % count == 0)
+        && read_floats(values, float_type).is_some_and(|v| v.iter().all(|v| v.is_finite()))
+        && zero_point.is_none_or(|id| {
+            stored(id).is_some_and(|(zero_type, zero_shape, _)| {
+                zero_type == data_type && zero_shape == blocks
+            })
+        })
 }
 
 /// One recognized chain, as operation and operand indices of the graph it was found in.
@@ -1982,7 +2088,8 @@ mod tests {
     }
 
     #[test]
-    fn an_authored_blockwise_dequantize_linear_keeps_its_lowering() {
+    fn an_authored_dequantize_linear_with_blocks_stays_compressed() {
+        // One scale per row and block of columns, with a zero point per block.
         let mut builder = MLGraphBuilder::new_uncompiled();
         let data = constant(&mut builder, DataType::Uint8, &[4, 8], stored_bytes(4, 8));
         let scale = float_constant(&mut builder, DataType::Float32, &[4, 2], &scale_values(8));
@@ -1992,6 +2099,37 @@ mod tests {
             .unwrap();
         let graph = finish(builder, weight);
         assert!(find_chains(&graph).is_empty());
+        assert_eq!(lower(&graph).of_type(BLOCKWISE).len(), 1);
+
+        // Stacked expert matrices: one scale per expert and output, no zero point.
+        let mut builder = MLGraphBuilder::new_uncompiled();
+        let bytes = stored_bytes(6, 8);
+        let data = constant(&mut builder, DataType::Int8, &[2, 3, 8], bytes);
+        let scale = float_constant(
+            &mut builder,
+            DataType::Float16,
+            &[2, 1, 8],
+            &scale_values(16),
+        );
+        let weight = builder.dequantize_linear(data, scale).unwrap();
+        let graph = finish(builder, weight);
+        let lowered = lower(&graph);
+        assert_eq!(lowered.of_type(BLOCKWISE).len(), 1);
+        assert!(lowered.of_type("mul").is_empty() && lowered.of_type("cast").is_empty());
+    }
+
+    #[test]
+    fn a_scale_shared_with_another_quantization_keeps_the_arithmetic() {
+        let mut builder = MLGraphBuilder::new_uncompiled();
+        let data = constant(&mut builder, DataType::Int8, &[4, 8], stored_bytes(4, 8));
+        let scale = float_constant(&mut builder, DataType::Float32, &[4, 2], &scale_values(8));
+        let weight = builder.dequantize_linear(data, scale).unwrap();
+        let input = builder
+            .input("q", &MLOperandDescriptor::new(DataType::Int8, vec![4, 8]))
+            .unwrap();
+        let other = builder.dequantize_linear(input, scale).unwrap();
+        let sum = builder.add(weight, other).unwrap();
+        let graph = finish(builder, sum);
         assert!(lower(&graph).of_type(BLOCKWISE).is_empty());
     }
 

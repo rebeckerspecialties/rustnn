@@ -13170,12 +13170,11 @@ impl CoremlMlProgramConverter {
         // returns -0 (a zero difference, or a zero scale, with a negative sign). Without a
         // float16 operand the exact lowering is the native one and takes the rewrite too.
         let exact = precision == crate::mlcontextoptions::CoremlFloat16Precision::Exact;
-        let chains = if exact
-            && graph_info
-                .operands
-                .iter()
-                .any(|operand| operand.descriptor.data_type == DataType::Float16)
-        {
+        let has_float16 = graph_info
+            .operands
+            .iter()
+            .any(|operand| operand.descriptor.data_type == DataType::Float16);
+        let chains = if exact && has_float16 {
             Vec::new()
         } else {
             super::coreml_blockwise::find_chains(folded.as_ref().unwrap_or(graph_info))
@@ -13195,6 +13194,13 @@ impl CoremlMlProgramConverter {
         let mut lowering_graph = LoweringGraph::new(graph_info)?;
         lowering_graph.exact_float16 = exact;
         lowering_graph.blockwise = blockwise;
+        if !(exact && has_float16) {
+            let mut blockwise = std::mem::take(&mut lowering_graph.blockwise);
+            blockwise.add_authored(graph_info, |operation| {
+                Self::constexpr_dequantize_supported(&lowering_graph, operation)
+            });
+            lowering_graph.blockwise = blockwise;
+        }
         lowering_graph.carried = CarriedStates::new(&lowering_graph, pairs)?;
         let graph_info = &lowering_graph;
         let mut weight_builder = super::WeightFileBuilder::new();

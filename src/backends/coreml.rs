@@ -171,6 +171,13 @@ impl<'context, 'builder> MLBackendBuilder<'context, 'builder> for CoremlBuilder 
             && !(float16_precision == CoremlFloat16Precision::Native
                 && has_float16_operand(&graph_info));
         let use_asset = use_asset && !cache_moves_route;
+        // An in-memory asset decompresses compressed weights when it loads: on an M4 Max the
+        // Neural Engine then holds and reads twice the bytes, and 8-bit weights gain nothing
+        // over float16. From a compiled bundle they stay compressed. Intel Macs keep the asset:
+        // they have no Neural Engine and run a bundle on the CPU only.
+        let keeps_compressed = !cfg!(all(target_os = "macos", target_arch = "x86_64"));
+        let use_asset =
+            use_asset && !(keeps_compressed && has_compressed_constants(&converted.data));
         // Core ML's in-memory asset cannot plan a stateful program ("Failed to build the
         // model execution plan using in-memory model with error code: -14", macOS 27.3,
         // for a two-operation recurrence as well as a language model); the URL compiler can.
@@ -235,6 +242,12 @@ fn supports_output_backings(graph: &GraphInfo) -> bool {
             .iter()
             .all(|dimension| matches!(dimension, crate::graph::Dimension::Static(_)))
     })
+}
+
+/// Whether the program stores weights in a MIL `constexpr_*` form, which Core ML expands.
+fn has_compressed_constants(program: &[u8]) -> bool {
+    const PREFIX: &[u8] = b"constexpr_";
+    program.windows(PREFIX.len()).any(|name| name == PREFIX)
 }
 
 /// The exact float16 lowering differs from the native one only where a float16 operand

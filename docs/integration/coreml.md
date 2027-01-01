@@ -134,7 +134,9 @@ point, `reshape` to blocks `[n, g, k / g]`, `mul` by a constant scale `[n, g, 1]
 back to `[n, k]`. The converter keeps such a weight quantized. The weights blob holds the
 original bytes, one scale per block and, for a nonzero zero point, one offset per block, and
 the model declares a `constexpr_blockwise_shift_scale` constant that CoreML decompresses
-itself. Nothing has to be enabled, and a graph without such a chain converts as before. [Converter internals](https://rustnn.github.io/rustnn/development/converters/#coreml)
+itself. A `dequantizeLinear` over an `int8` or `uint8` constant takes the same form when its
+scale has one value per block, for example one per row of every expert in a stack of matrices.
+Nothing has to be enabled, and a graph without either converts as before. [Converter internals](https://rustnn.github.io/rustnn/development/converters/#coreml)
 lists what is recognized.
 
 - The constant holds the values of the chain: `(q - zero) * scale`, rounded once in its
@@ -145,11 +147,14 @@ lists what is recognized.
   float16 weight of those values gives on that load route.
 - `matmul(x, transpose(W))` reads the constant with `transpose_y`, without a `transpose`
   operation. A table that a `gather` and such an output projection share is stored once.
-- What it saves depends on the load route. Through the URL compiler, CoreML used to evaluate
-  the chain into a float copy of every weight at compile time; that work and its memory peak
-  are gone. On the in-memory route the chain used to be evaluated on every dispatch; now the
-  load decompresses the constant once, so the build takes longer and each dispatch is
-  faster.
+- A program with compressed weights, in this form or as `constexpr_affine_dequantize`, loads
+  from a compiled bundle (`CoremlLoadRoute::CompiledUrl` or `RustExport`) even when it has
+  float16 operands under the `Native` lowering, which otherwise
+  [stay on the in-memory route](#compiled-bundle-cache). Intel Macs are the exception: they have
+  no Neural Engine and run a bundle on the CPU only. An in-memory
+  asset decompresses them when it loads. On an M4 Max (macOS 27.3.1) the Neural Engine then held
+  101 MB for 32 experts of 1024 x 512 and took 4.9 ms, the same as with float16 weights; from a
+  bundle it held 51 MB and took 0.55 ms.
 - With `float16_precision = Exact`, a graph with float16 operands keeps the literal chain.
 
 ## Compiled-bundle cache

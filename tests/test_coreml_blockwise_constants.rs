@@ -3,8 +3,10 @@
 //!
 //! Each case builds the chain twice. The first graph is recognized by the CoreML converter;
 //! in the second the `cast` has another reader, which keeps the literal lowering. Both run
-//! on the CoreML runtime, as a stateless program through the in-memory route and through
-//! the URL compiler and as a program that carries state. A `gather` of every row reads the
+//! on the CoreML runtime, as a stateless program and as a program that carries state. The
+//! literal lowering of a stateless program goes through the in-memory route and through the URL
+//! compiler; a program with the compressed constant goes through the URL compiler, except for the
+//! in-memory route on an Intel Mac. A `gather` of every row reads the
 //! constant back, and both lowerings must return `fl((q - zero) * scale)`, rounded once in
 //! the chain's float type. Every block holds every byte value, so each scale meets each
 //! stored integer, including the one equal to the zero point (a zero whose sign is the
@@ -72,7 +74,7 @@ struct Case {
 /// How the program is built and loaded.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Program {
-    /// Stateless, loaded as an in-memory asset.
+    /// Stateless, loaded as an in-memory asset unless it has a compressed constant.
     InMemory,
     /// Stateless, with a `gather` over a rank-0 index, which the backend compiles from a URL.
     Url,
@@ -80,11 +82,17 @@ enum Program {
     Stateful,
 }
 
+/// Where a program with a compressed constant loads from a bundle: not on Intel Macs, which run
+/// a bundle on the CPU only.
+const COMPRESSED_FROM_BUNDLE: bool = !cfg!(all(target_os = "macos", target_arch = "x86_64"));
+
 impl Program {
-    fn route(self) -> CoremlLoadRoute {
+    fn route(self, compressed: bool) -> CoremlLoadRoute {
         match self {
-            Program::InMemory => CoremlLoadRoute::InMemoryAsset,
-            Program::Url | Program::Stateful => CoremlLoadRoute::CompiledUrl,
+            Program::InMemory if !(compressed && COMPRESSED_FROM_BUNDLE) => {
+                CoremlLoadRoute::InMemoryAsset
+            }
+            _ => CoremlLoadRoute::CompiledUrl,
         }
     }
 
@@ -262,12 +270,14 @@ fn transposes(model: &[u8]) -> usize {
         .count()
 }
 
-/// Runs `graph` on the CPU and returns the bytes of `rows` and `product`.
+/// Runs `graph` on the CPU and returns the bytes of `rows` and `product`. `compressed` tells
+/// whether its program has the compressed constant.
 fn run(
     case: Case,
     graph: GraphInfo,
     precision: CoremlFloat16Precision,
     program: Program,
+    compressed: bool,
 ) -> (Vec<u8>, Vec<u8>) {
     let output_names: Vec<String> = graph
         .output_operands
@@ -288,7 +298,11 @@ fn run(
     let Some(LoadDiagnostics::Coreml(diagnostics)) = compiled.rustnn_load_diagnostics() else {
         panic!("CoreML load diagnostics")
     };
-    assert_eq!(diagnostics.route, program.route(), "{case:?} {precision:?}");
+    assert_eq!(
+        diagnostics.route,
+        program.route(compressed),
+        "{case:?} {precision:?}"
+    );
     assert_eq!(
         diagnostics.carried_state_pairs.len(),
         usize::from(program == Program::Stateful)
@@ -460,8 +474,8 @@ fn check(case: Case, precision: CoremlFloat16Precision, program: Program, blockw
         assert_eq!(transposes(&model), 0, "{label}");
     }
 
-    let (blockwise_rows, blockwise_product) = run(case, recognized, precision, program);
-    let (literal_rows, literal_product) = run(case, literal, precision, program);
+    let (blockwise_rows, blockwise_product) = run(case, recognized, precision, program, blockwise);
+    let (literal_rows, literal_product) = run(case, literal, precision, program, false);
     let expected = expected(case);
     assert_same_bits(
         &format!("{label}: literal lowering"),
@@ -534,5 +548,60 @@ fn float32_chains_return_the_bits_of_the_literal_lowering() {
 fn exact_float16_graphs_keep_the_literal_chain() {
     for case in cases(DataType::Float16) {
         check(case, CoremlFloat16Precision::Exact, Program::Url, false);
+    }
+}
+
+/// An in-memory asset holds 8-bit weights decompressed, so a program with compressed constants
+/// loads from a compiled bundle. The same program with float weights stays in memory.
+#[test]
+fn compressed_weights_load_from_a_bundle() {
+    for compressed in [true, false] {
+        let route = Program::InMemory.route(compressed);
+        let mut context = MLContext::create(
+            &MLContextOptions::new(MLPowerPreference::Default, false).with_rustnn_device_hint(
+                BackendDevice::Coreml {
+                    device_type: DeviceType::Cpu,
+                },
+            ),
+        )
+        .unwrap();
+        let float = |shape| MLOperandDescriptor::new(DataType::Float32, shape);
+        let mut builder = MLGraphBuilder::new(&mut context).unwrap();
+        let x = builder.input("x", &float(vec![1, 2])).unwrap();
+        let weight = if compressed {
+            let stored = MLOperandDescriptor::new(DataType::Int8, vec![2, 2]);
+            let stored = builder
+                .constant_from_slice(&stored, &[2i8, 0, -4, 8])
+                .unwrap();
+            let scale = builder
+                .constant_from_slice(&float(vec![2, 1]), &[0.5f32, 0.25])
+                .unwrap();
+            builder.dequantize_linear(stored, scale).unwrap()
+        } else {
+            builder
+                .constant_from_slice(&float(vec![2, 2]), &[1.0f32, 0.0, -1.0, 2.0])
+                .unwrap()
+        };
+        let y = builder.matmul(x, weight).unwrap();
+        let mut graph = builder.build(&MLNamedOperands::from([("y", y)])).unwrap();
+        let Some(LoadDiagnostics::Coreml(diagnostics)) = graph.rustnn_load_diagnostics() else {
+            panic!("no CoreML load diagnostics");
+        };
+        assert_eq!(diagnostics.route, route, "compressed {compressed}");
+        let descriptor = MLTensorDescriptor::new(DataType::Float32, vec![1, 2]);
+        let descriptor = descriptor.to_readable().to_writable();
+        let input = context.create_tensor(&descriptor).unwrap();
+        let output = context.create_tensor(&descriptor).unwrap();
+        context.write_tensor(&input, &[3.0f32, 5.0]).unwrap();
+        context
+            .dispatch(
+                &mut graph,
+                &MLNamedTensors::from([("x", &input)]),
+                &MLNamedTensors::from([("y", &output)]),
+            )
+            .unwrap();
+        let mut actual = [0.0f32; 2];
+        context.read_tensor(&output, &mut actual).unwrap();
+        assert_eq!(actual, [-2.0, 10.0], "compressed {compressed}");
     }
 }

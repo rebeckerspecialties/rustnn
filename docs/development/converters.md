@@ -175,9 +175,8 @@ Rules that hold for every converter:
   point, an offset of that shape in the stored type, and CoreML decompresses the constant
   instead of evaluating the chain into a float copy.
   Every intermediate of the chain must be read by the chain alone and none may be a graph
-  output; a graph that does not match is lowered as before, and an authored `dequantizeLinear`
-  keeps its own lowering. The constant is `(q - zero) * scale` rounded once in the chain's
-  float type, as in the literal chain (the module documentation has the argument, and
+  output; a graph that does not match is lowered as before. The constant is
+  `(q - zero) * scale` rounded once in the chain's float type, as in the literal chain (the module documentation has the argument, and
   `tests/test_coreml_blockwise_constants.rs` reads the constant back through a `gather` and
   compares the bits on the runtime for both float types and both compile routes).
   - The reader `matmul(x, transpose(W))` is emitted as `matmul` with `transpose_y = true`
@@ -188,11 +187,14 @@ Rules that hold for every converter:
     computed at run time, so float16 results can differ in rounding from the literal
     lowering on either load route. The same test checks a dense `matmul` over the constant
     against a host reference within float rounding, not bit for bit.
-  - Where the cost goes depends on the load route. Through the URL compiler the literal
-    chain was evaluated at compile time into a float copy, and the compressed constant
-    removes that. On the in-memory route the literal chain was evaluated on every dispatch;
-    with the compressed constant the load pays for the decompression once and dispatch
-    gets faster.
+  - An authored `dequantizeLinear` takes the same form when its data is an int8 or uint8
+    constant, its scale is a finite constant of the same rank whose dimensions divide those of
+    the data, and its zero point, if any, has the type of the data and the shape of the scale
+    (`BlockwiseConstants::add_authored`). `constexpr_affine_dequantize` keeps the forms it can
+    express. A scale or zero point shared with another quantization operation that stays
+    arithmetic keeps the arithmetic, because that lowering may store it in another shape.
+  - The backend loads a program with a `constexpr_*` constant from a compiled bundle, except on
+    Intel Macs. An in-memory asset holds the constants decompressed.
   - The exact float16 lowering of a graph with float16 operands keeps the literal chain: in
     its Pipeline the compressed constant returned `+0` where the literal chain returns `-0`
     (macOS 27.3, CPU).
