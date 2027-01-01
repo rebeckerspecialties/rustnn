@@ -252,9 +252,9 @@ weights mapped from the app bundle, three chat turns, tokens as in `expected.jso
 | 3, 40 tokens | 598 / 639 ms | 24.0 / 24.9 ms | 27 / 29 MB, 27 / 29 MB | 44 / 42 MB | 23 MB |
 
 The decoder on the Neural Engine (D) against the CPU kernel (B), two launches each, ranges over the
-three turns. The tokens of B equal `expected.json`. Those of D equal it in turns 1 and 3 and for the
-first 39 of 45 in turn 2: D computes in float16 and rounds the output matrices of the experts to 8 bits once
-more, to merge them into one. On 768 tokens of text that second rounding raised the perplexity from 11.95
+three turns. The tokens of B equal `expected.json`. Those of D equal it in turns 1 and 3; in turn 2 they
+leave it after 27 of 45 and equal the float32 reference to the end, as on the Mac. D computes in float16 and
+rounds the output matrices of the experts to 8 bits once more, to merge them into one. On 768 tokens of text that second rounding raised the perplexity from 11.95
 to 11.97 (float32 weights: 11.89). Peak is the largest footprint of the process, which is reached while the
 graphs are built:
 
@@ -264,6 +264,10 @@ graphs are built:
 | D, 3 layers per graph | 57 to 58 ms | 4.8 to 6.1 ms | 5.9 to 6.6 mJ | 394 / 381 MB | 80 MB | 1341 MB |
 | D, 2 layers per graph | 58 to 59 ms | 6.4 to 7.2 ms | 7.3 to 8.1 mJ | 282 / 278 MB | 82 MB | 1342 MB |
 | B, 2 threads | 21 to 23 ms | 32 to 34 ms | 77 to 94 mJ | 39 MB | 28 MB | 0 |
+
+The times of D here and below are from before its experts computed `x / (1 + exp(-x))`
+[in place of `sigmoid`](../integration/coreml.md#float16-precision). With it, 6 layers per graph take 52.3 to
+53.6 ms per token, 4.3 to 4.7 ms of it on the processor.
 
 The first token after 18 new prompt tokens takes 149 to 170 ms with D, and after 40 new ones 245 to 286 ms:
 a pass takes as long for 8 tokens as for one. The graphs are ready 70 to 78 s after the first launch of a new
@@ -319,6 +323,20 @@ One routed layer (A), float16, k = 8, p50 in ms, correct unless noted:
 On this phone the Neural Engine is the fastest unit for both sizes, and `graph-dense-conv` the fastest graph
 there that needs no host read. Core ML plans 27 of its 34 operations for the Neural Engine, and none of
 those of `gather` and `binned`.
+
+[A layer of a published model](#a-layer-of-a-published-model), the first of OLMoE with 402 MB of 8-bit
+weights, 2027-01-01, `w8`, two launches each:
+
+| Request | Strategy | 1 token | 16 tokens | Peak | Largest relative error |
+|---|---|---|---|---|---|
+| NPU | `graph-dense-conv` | 12.5 / 12.4 ms | 15.9 / 15.7 ms | 825 MB | 7.2e-4 |
+| CPU | `graph-gather-matmul` | 22.0 / 20.0 ms | not run | 824 MB | 3.3e-3 |
+| | `graph-dense-all` | 39.4 / 39.8 ms | 46.6 / 46.6 ms | 1361 MB, 1898 MB with 16 tokens | 3.3e-3 |
+| GPU | both | killed | killed | over 2098 MB | |
+
+After the build the process holds 13 MB, and the Neural Engine 403 MB. This chip reads 1024 hidden
+values at full speed: with 1040 the layer takes the same 12.5 ms. On the GPU, Core ML widens the 8-bit weights
+to float16 while it loads the graph, and iOS ends the process at its limit of 2098 MB.
 
 ## 5. AMD GPU (MIGraphX)
 
