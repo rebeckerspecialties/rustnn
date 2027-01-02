@@ -137,6 +137,9 @@ For a Neural Engine request, rustnn therefore writes every float16 `sigmoid`, al
 -11.09 it returns 0, where the exact value is at most 1.6e-5. `rustnn-cli --convert coreml` and
 `ConvertedGraph::write_coreml_bundle` do not know the device and keep `sigmoid`.
 
+An iPhone 12 has the same fault. An expert layer of OLMoE, which computes `x * sigmoid(x)`, was 1.5e-2 to
+1.8e-2 off there, and is 6e-4 to 7e-4 off as rustnn writes it, in the same time.
+
 Two more functions are coarse there by either route, and rustnn does not replace them: `gelu` is up to
 6.2e-3 off (4% of the value at 0.25) and `elu` up to 6.9e-3 (6% at -0.12).
 
