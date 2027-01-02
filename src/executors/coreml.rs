@@ -22,7 +22,6 @@
     )
 )]
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::io::Write;
@@ -695,7 +694,7 @@ pub(crate) fn compile_model(
     // Owned so the in-memory path can hand the buffers to NSData without
     // copying (weight blobs reach hundreds of MB); the Arcs keep them valid
     // for the URL fallback below even after the NSData objects are released.
-    let model_bytes = Arc::new(model_bytes);
+    let model_bytes = Arc::new(program_for_device(model_bytes, device_type));
     let weights_data = weights_data.map(Arc::new);
     LoadTrace::new(device_type).compile_routes(
         resolved,
@@ -706,29 +705,25 @@ pub(crate) fn compile_model(
             CoremlLoadRoute::InMemoryAsset => {
                 compile_model_from_asset(&model_bytes, weights_data.as_ref(), trace)
             }
-            CoremlLoadRoute::CompiledUrl => compile_model_from_url(
-                &program_for_file(&model_bytes, device_type),
-                weights_data.as_ref(),
-                trace,
-            ),
-            CoremlLoadRoute::RustExport => compile_model_from_export(
-                &program_for_file(&model_bytes, device_type),
-                weights_data.as_ref(),
-                trace,
-            ),
+            CoremlLoadRoute::CompiledUrl => {
+                compile_model_from_url(&model_bytes, weights_data.as_ref(), trace)
+            }
+            CoremlLoadRoute::RustExport => {
+                compile_model_from_export(&model_bytes, weights_data.as_ref(), trace)
+            }
         },
     )
 }
 
-/// The program to write to a compiled file that runs on `device_type`.
-fn program_for_file(
-    model_bytes: &[u8],
+/// The converted program as it is loaded for `device_type`.
+fn program_for_device(
+    model_bytes: Vec<u8>,
     device_type: crate::backend_selection::DeviceType,
-) -> Cow<'_, [u8]> {
+) -> Vec<u8> {
     (device_type == crate::backend_selection::DeviceType::Npu)
-        .then(|| CoremlMlProgramConverter::rewrite_for_neural_engine_file(model_bytes))
+        .then(|| CoremlMlProgramConverter::rewrite_for_neural_engine(&model_bytes))
         .flatten()
-        .map_or(Cow::Borrowed(model_bytes), Cow::Owned)
+        .unwrap_or(model_bytes)
 }
 
 fn compile_model_from_asset(

@@ -123,25 +123,31 @@ selected with `RustNNOptions::coreml.float16_precision`:
   and longer builds. Float32 work is not eligible for the Neural Engine, so under a Neural
   Engine request `Exact` gets its values by running that work elsewhere.
 
-The Neural Engine also approximates some functions, and coarser when the model comes from a
-[compiled file](#compile-routes) than from memory. Largest errors for float16 inputs from -12 to 12 on
-an M4 Max (macOS 27.3.1):
+The Neural Engine approximates some functions, and not in the same way for a model in memory and one from a
+[compiled file](#compile-routes). For a Neural Engine request, rustnn therefore writes float16 `sigmoid`,
+`gelu`, `elu` and `softplus` with operations that are accurate there. That covers the `sigmoid` of `gru` and
+`lstm` too. Of the 63,488 finite float16 inputs, this many gave a result further from the exact value than the
+WebNN conformance tests allow (M4 Max, macOS 27.3.1, and the same on an iPhone 12):
 
-| Function | In memory | From a file | From a file, as rustnn writes it |
-|---|---|---|---|
-| `sigmoid(x)` | 8e-4 | 3.4e-3 | 9e-4 |
-| `x * sigmoid(x)`, which Core ML runs as its own SiLU | 3.6e-3 | 1.5e-2, 5% of the value at 0.5 | 4.9e-3 at 6, where float16 steps are 3.9e-3 |
+| Function | Allowed, in float16 steps | Core ML's own, in memory | Core ML's own, from a file | As rustnn writes it, both |
+|---|---|---|---|---|
+| `sigmoid` | 10 | 1,749 | 3,305 | 0, at most 9 steps off |
+| `gelu` | 18 | 26,840 | 26,840 | 0, at most 9 |
+| `elu` | 18 | 13,399 | 13,399 | 0, at most 12 |
+| `softplus` | 18 | 0, on the CPU | 14,762 | 0, at most 10 |
+| `x * sigmoid(x)` | 11 | 2,010 | 30,568 | 13, at most 16 |
 
-For a Neural Engine request, rustnn therefore writes every float16 `sigmoid`, also those of `gru` and
-`lstm`, to a file as `1 / (1 + exp(-x))`. That takes 0.004 to 0.015 ms longer for 262,144 values. Below
--11.09 it returns 0, where the exact value is at most 1.6e-5. `rustnn-cli --convert coreml` and
-`ConvertedGraph::write_coreml_bundle` do not know the device and keep `sigmoid`.
+`tanh` needs no replacement (at most 11 steps off, 16 allowed). `exp` is up to 10 steps off and `log` up to 91
+near 1; both stay as they are. The Neural Engine returns a number for a NaN input, with these forms as with Core
+ML's own.
 
-An iPhone 12 has the same fault. An expert layer of OLMoE, which computes `x * sigmoid(x)`, was 1.5e-2 to
-1.8e-2 off there, and is 6e-4 to 7e-4 off as rustnn writes it, in the same time.
+Between two convolutions on an iPhone 12, 262,144 values of `gelu` take 0.09 ms longer this way and `elu` 0.03 ms.
+`sigmoid` takes the same time, and `softplus` 0.17 ms less, because it no longer moves to the CPU. Core ML runs a
+small graph from a file on the CPU. The added operations can move one that holds little more than the function to
+the Neural Engine, which took 0.5 to 0.6 ms instead of 0.2 ms there.
 
-Two more functions are coarse there by either route, and rustnn does not replace them: `gelu` is up to
-6.2e-3 off (4% of the value at 0.25) and `elu` up to 6.9e-3 (6% at -0.12).
+`rustnn-cli --convert coreml` and `ConvertedGraph::write_coreml_bundle` do not know the device and keep the
+functions of Core ML.
 
 `docs/development/converters.md` lists the lowering rules for both. The WPT harness selects the
 lowering with `WPT_COREML_FLOAT16=native|exact` and the device with `WPT_COREML_DEVICE`.
