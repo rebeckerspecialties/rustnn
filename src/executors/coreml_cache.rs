@@ -25,7 +25,7 @@ use super::load::{
 use super::{
     CompiledCoremlModel, CoremlModelBacking, CoremlWeightStorage, LoadTrace, ReleaseOnDrop,
     compile_model, copy_dir_recursively, has_single_program_output_scope, model_aliases,
-    nsurl_from_path, prepare_compiled_model_with_weights, prepare_exported_model,
+    nsurl_from_path, prepare_compiled_model_with_weights, prepare_exported_model, program_for_file,
     rustnn_coreml_load, shim_error_to_string,
 };
 use crate::backend_selection::DeviceType;
@@ -273,6 +273,7 @@ pub(crate) fn compile_model_cached(
     else {
         return compile(model_bytes, weights_data);
     };
+    let model_bytes = program_for_file(&model_bytes, device_type).into_owned();
     let inputs = CacheKeyInputs::new(
         &model_bytes,
         weights_data.as_deref(),

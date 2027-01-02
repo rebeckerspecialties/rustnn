@@ -22,6 +22,7 @@
     )
 )]
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::io::Write;
@@ -38,7 +39,7 @@ use objc_bridge::{AnyClass, AnyObject, Bool, RcBlock, autoreleasepool, class, ms
 use super::coreml_dtype::{ArrayLayout, NativeType, boundary_error, from_native, to_native};
 #[cfg(any(target_vendor = "apple", test))]
 use crate::converters::CoremlConstantCopies;
-use crate::converters::CoremlPassthrough;
+use crate::converters::{CoremlMlProgramConverter, CoremlPassthrough};
 #[cfg(target_vendor = "apple")]
 use crate::converters::{
     INPUT_ALIASES_METADATA_KEY, OUTPUT_ALIASES_METADATA_KEY, OUTPUT_CONSTANT_COPIES_METADATA_KEY,
@@ -705,14 +706,29 @@ pub(crate) fn compile_model(
             CoremlLoadRoute::InMemoryAsset => {
                 compile_model_from_asset(&model_bytes, weights_data.as_ref(), trace)
             }
-            CoremlLoadRoute::CompiledUrl => {
-                compile_model_from_url(&model_bytes, weights_data.as_ref(), trace)
-            }
-            CoremlLoadRoute::RustExport => {
-                compile_model_from_export(&model_bytes, weights_data.as_ref(), trace)
-            }
+            CoremlLoadRoute::CompiledUrl => compile_model_from_url(
+                &program_for_file(&model_bytes, device_type),
+                weights_data.as_ref(),
+                trace,
+            ),
+            CoremlLoadRoute::RustExport => compile_model_from_export(
+                &program_for_file(&model_bytes, device_type),
+                weights_data.as_ref(),
+                trace,
+            ),
         },
     )
+}
+
+/// The program to write to a compiled file that runs on `device_type`.
+fn program_for_file(
+    model_bytes: &[u8],
+    device_type: crate::backend_selection::DeviceType,
+) -> Cow<'_, [u8]> {
+    (device_type == crate::backend_selection::DeviceType::Npu)
+        .then(|| CoremlMlProgramConverter::rewrite_for_neural_engine_file(model_bytes))
+        .flatten()
+        .map_or(Cow::Borrowed(model_bytes), Cow::Owned)
 }
 
 fn compile_model_from_asset(

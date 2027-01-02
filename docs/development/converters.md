@@ -281,6 +281,10 @@ Rules that hold for every converter:
   - Pipeline boundaries take shape bounds through every shape-preserving MIL operation
     (casts and copies, unary arithmetic, activations, normalization, `softmax`), so a
     bounded dynamic dimension keeps its provenance across a cut.
+- A program written to a file for a Neural Engine request replaces functions the Neural Engine
+  evaluates inaccurately from there (`src/converters/coreml_mlprogram/neural_engine.rs`): a float16
+  `sigmoid` becomes `1 / (1 + exp(-x))`. In memory, and for the CPU and the GPU, the converted
+  program is unchanged. [Measured errors](../integration/coreml.md#float16-precision).
 - The internal `shape` extension lowers to MIL `shape`, retaining its native int32 result
   inside CoreML and widening the public int64 result at readback. Imported shape tensors
   retain their type and rank through the shared `unsqueeze` inference path.

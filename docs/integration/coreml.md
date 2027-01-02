@@ -123,9 +123,22 @@ selected with `RustNNOptions::coreml.float16_precision`:
   and longer builds. Float32 work is not eligible for the Neural Engine, so under a Neural
   Engine request `Exact` gets its values by running that work elsewhere.
 
-The Neural Engine also approximates some functions. On an M4 Max (macOS 27.3.1) its `sigmoid` is up
-to 0.03 off near 0.5, and `x * sigmoid(x)`, written out or as Core ML's `silu`, up to 0.015. A graph
-that needs more can compute `x / (1 + exp(-x))`, which also runs there and was at most 0.001 off.
+The Neural Engine also approximates some functions, and coarser when the model comes from a
+[compiled file](#compile-routes) than from memory. Largest errors for float16 inputs from -12 to 12 on
+an M4 Max (macOS 27.3.1):
+
+| Function | In memory | From a file | From a file, as rustnn writes it |
+|---|---|---|---|
+| `sigmoid(x)` | 8e-4 | 3.4e-3 | 9e-4 |
+| `x * sigmoid(x)`, which Core ML runs as its own SiLU | 3.6e-3 | 1.5e-2, 5% of the value at 0.5 | 4.9e-3 at 6, where float16 steps are 3.9e-3 |
+
+For a Neural Engine request, rustnn therefore writes every float16 `sigmoid`, also those of `gru` and
+`lstm`, to a file as `1 / (1 + exp(-x))`. That takes 0.004 to 0.015 ms longer for 262,144 values. Below
+-11.09 it returns 0, where the exact value is at most 1.6e-5. `rustnn-cli --convert coreml` and
+`ConvertedGraph::write_coreml_bundle` do not know the device and keep `sigmoid`.
+
+Two more functions are coarse there by either route, and rustnn does not replace them: `gelu` is up to
+6.2e-3 off (4% of the value at 0.25) and `elu` up to 6.9e-3 (6% at -0.12).
 
 `docs/development/converters.md` lists the lowering rules for both. The WPT harness selects the
 lowering with `WPT_COREML_FLOAT16=native|exact` and the device with `WPT_COREML_DEVICE`.

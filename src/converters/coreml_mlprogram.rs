@@ -521,6 +521,8 @@ fn equivalent_output_names(graph: &LoweringGraph<'_>) -> HashMap<String, String>
         })
         .collect()
 }
+#[cfg(any(feature = "coreml-runtime", test))]
+mod neural_engine;
 mod precision;
 
 /// Whether a layerNormalization normalizes the trailing axes in ascending order, the layout
