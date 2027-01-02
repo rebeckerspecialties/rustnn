@@ -14,6 +14,11 @@ static BURN_CPU_EXPECTED_FAILURES: LazyLock<HashSet<&'static str>> =
 static COREML_EXPECTED_FAILURES: LazyLock<HashSet<&'static str>> =
     LazyLock::new(|| parse_expected_failures(include_str!("coreml_expected_failures.txt")));
 
+/// Failures of a Neural Engine request (`WPT_COREML_DEVICE=npu`) besides the ones above, with the
+/// tolerance of WPT (`WPT_STRICT_TOLERANCE=1`).
+static COREML_NPU_EXPECTED_FAILURES: LazyLock<HashSet<&'static str>> =
+    LazyLock::new(|| parse_expected_failures(include_str!("coreml-npu_expected_failures.txt")));
+
 static LITERT_EXPECTED_FAILURES: LazyLock<HashSet<&'static str>> =
     LazyLock::new(|| parse_expected_failures(include_str!("litert_expected_failures.txt")));
 
@@ -44,7 +49,11 @@ fn parse_expected_failures(contents: &'static str) -> HashSet<&'static str> {
 pub fn is_expected_failure(backend: &str, trial_name: &str) -> bool {
     match backend {
         "burn-cpu" => BURN_CPU_EXPECTED_FAILURES.contains(trial_name),
-        "coreml" => COREML_EXPECTED_FAILURES.contains(trial_name),
+        "coreml" => {
+            COREML_EXPECTED_FAILURES.contains(trial_name)
+                || (super::wpt_config::coreml_requested_device() == "npu"
+                    && COREML_NPU_EXPECTED_FAILURES.contains(trial_name))
+        }
         "litert" => LITERT_EXPECTED_FAILURES.contains(trial_name),
         "cann" => CANN_EXPECTED_FAILURES.contains(trial_name),
         "migraphx" => MIGRAPHX_EXPECTED_FAILURES.contains(trial_name),
@@ -66,6 +75,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let coreml_entries = entries(include_str!("coreml_expected_failures.txt"));
+        let coreml_npu_entries = entries(include_str!("coreml-npu_expected_failures.txt"));
         let litert_entries = entries(include_str!("litert_expected_failures.txt"));
         let cann_entries = entries(include_str!("cann_expected_failures.txt"));
         let onnx_entries = entries(include_str!("onnx_expected_failures.txt"));
@@ -78,6 +88,13 @@ mod tests {
                 .iter()
                 .all(|entry| entry.starts_with("coreml::"))
         );
+        assert_eq!(
+            coreml_npu_entries.len(),
+            super::COREML_NPU_EXPECTED_FAILURES.len()
+        );
+        assert!(coreml_npu_entries.iter().all(|entry| {
+            entry.starts_with("coreml::") && !super::COREML_EXPECTED_FAILURES.contains(entry)
+        }));
         assert_eq!(litert_entries.len(), super::LITERT_EXPECTED_FAILURES.len());
         assert!(
             litert_entries

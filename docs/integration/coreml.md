@@ -113,8 +113,9 @@ selected with `RustNNOptions::coreml.float16_precision`:
   one MIL program and is the only form the Neural Engine can execute. In the CoreML WPT corpus
   on an M4 Max (macOS 27.2), CPU requests pass every float16 trial and GPU requests fail only
   the `resample2d` nearest-neighbour ties they share with float32. Neural Engine requests fail
-  some float16 trials: arg reductions, widening of subnormals, `elu`, `l2Pool2d` and
-  `roundEven` ties.
+  some float16 trials with the tolerance of WPT: arg reductions, `exp`, `l2Pool2d`, `roundEven`
+  ties, NaN in a widening `cast`, an edge `pad` of subnormals and a 5-D `batchNormalization`
+  (`tests/wpt_conformance/coreml-npu_expected_failures.txt`).
 - `Exact` keeps float16 storage but evaluates float16 arithmetic, activations, normalization and
   data movement in float32, rounding once at each WebNN result, and materializes explicit
   float16 rounding boundaries as Pipeline children. In the same WPT corpus it passes every
@@ -603,6 +604,7 @@ Rules and consequences:
 make test-wpt-coreml              # full WPT suite, expected failures are non-fatal
 make test-wpt-coreml-report       # same, plus the JSON report
 make wpt-sync-coreml              # regenerate tests/wpt_conformance/coreml_expected_failures.txt
+make test-wpt-coreml-npu          # Neural Engine request, both compile routes, the tolerance of WPT
 make test-coreml                  # unit and integration tests
 WPT_COREML_TENSOR_MODE=persistent make test-wpt-coreml
 WPT_COREML_TENSOR_MODE=backings make test-wpt-coreml

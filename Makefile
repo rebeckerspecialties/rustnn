@@ -227,6 +227,21 @@ test-wpt-coreml:
 	WPT_BACKEND=coreml $(CARGO) test --test run_wpt_conformance --features $(WPT_COREML_FEATURES) -- $(if $(TEST_FILTER),$(TEST_FILTER),coreml)
 	$(MAKE) test-wpt-tolerance-parity
 
+# The Neural Engine of this Mac, with the tolerance of WPT and the tests of tests/wpt_proposed. A
+# compiled file can give it other approximations than a model in memory, so the suite runs on both.
+.PHONY: test-wpt-coreml-npu wpt-sync-coreml-npu
+test-wpt-coreml-npu: require-wpt-cache
+	@status=0; for route in auto rust-export; do \
+		echo "[WPT] compile route: $$route"; \
+		WPT_BACKEND=coreml WPT_COREML_DEVICE=npu WPT_STRICT_TOLERANCE=1 WPT_EXTRA_DIR=tests/wpt_proposed \
+		WPT_COREML_COMPILE_ROUTE=$$route $(CARGO) test --test run_wpt_conformance \
+		--features coreml-runtime,coreml-export -- $(if $(TEST_FILTER),$(TEST_FILTER),coreml) || status=1; \
+	done; exit $$status
+
+wpt-sync-coreml-npu: fetch-wpt
+	./scripts/update_expected_failures.sh coreml-npu 2>&1 | tee /tmp/wpt-coreml-npu.log || true
+	@grep -q -F '[WPT] result:' /tmp/wpt-coreml-npu.log
+
 .PHONY: test-wpt-burn-cpu wpt-sync-burn-cpu test-wpt-tolerance test-wpt-tolerance-parity test-wpt-source-tolerance
 test-wpt-source-tolerance:
 	node --test scripts/wpt_bridge/source-tolerance.test.mjs scripts/wpt_bridge/wpt-tolerance-env.test.mjs
@@ -598,6 +613,8 @@ help:
 	@echo "  wpt-sync-onnx      - Regenerate ONNX expected-failures"
 	@echo "  wpt-sync-litert    - Regenerate LiteRT expected-failures"
 	@echo "  wpt-sync-coreml    - Regenerate CoreML expected-failures (macOS)"
+	@echo "  test-wpt-coreml-npu - Run WPT suite via CoreML for the Neural Engine, strict tolerance (macOS)"
+	@echo "  wpt-sync-coreml-npu - Regenerate its expected-failures (Mac with a Neural Engine)"
 	@echo "  wpt-sync-trtx      - Regenerate TensorRT expected-failures (requires GPU)"
 	@echo "  wpt-sync-migraphx  - Regenerate MIGraphX expected-failures (requires a ROCm GPU)"
 	@echo "  wpt-sync-cann      - Regenerate CANN expected-failures (requires device)"

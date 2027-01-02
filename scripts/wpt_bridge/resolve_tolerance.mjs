@@ -1,11 +1,14 @@
 // Resolve a source callback after the Rust builder has inferred intermediate shapes.
 // Do not duplicate WPT's tolerance formulas or infer shapes from expected values.
-import {readFileSync} from 'node:fs';
+import {existsSync, readFileSync} from 'node:fs';
 import path from 'node:path';
 import {loadWptConformanceFile} from './load-wpt-file.mjs';
 
 const [wptDir, fileName, testName] = process.argv.slice(2);
-const jsPath = path.join(wptDir, 'webnn/conformance_tests', fileName);
+const upstreamPath = path.join(wptDir, 'webnn/conformance_tests', fileName);
+const extraDir = process.env.WPT_EXTRA_DIR;
+const jsPath = extraDir && !existsSync(upstreamPath) ?
+    path.join(extraDir, fileName) : upstreamPath;
 const loaded = loadWptConformanceFile(readFileSync(jsPath, 'utf8'), fileName, {
   utilsPath: path.join(wptDir, 'webnn/resources/utils.js')
 });

@@ -81,8 +81,8 @@ Use the Makefile targets; they set feature flags and environment variables consi
 | `test-wpt` | WPT conformance on ONNX Runtime CPU |
 | `test-wpt-tolerance`, `test-wpt-tolerance-parity` | Backend-independent comparison regressions and direct upstream JavaScript-helper parity; the latter requires Node.js and a fetched WPT corpus and also runs after successful full ONNX/CoreML WPT targets |
 | `test-wpt-op OP=relu` | One operation; `WPT_BACKEND=onnx|trtx|migraphx|litert|coreml` selects the backend |
-| `test-wpt-trtx`, `test-wpt-migraphx`, `test-wpt-litert`, `test-wpt-coreml`, `test-wpt-cann` | Per-backend WPT runs (CANN cross-compiles and runs on the device over `hdc`); `test-wpt-report` and `test-wpt-coreml-report` also write the JSON report |
-| `wpt-sync-onnx`, `wpt-sync-trtx`, `wpt-sync-migraphx`, `wpt-sync-litert`, `wpt-sync-coreml`, `wpt-sync-cann` | Regenerate snapshots and expected-failure lists |
+| `test-wpt-trtx`, `test-wpt-migraphx`, `test-wpt-litert`, `test-wpt-coreml`, `test-wpt-coreml-npu`, `test-wpt-cann` | Per-backend WPT runs (CANN cross-compiles and runs on the device over `hdc`); `test-wpt-report` and `test-wpt-coreml-report` also write the JSON report |
+| `wpt-sync-onnx`, `wpt-sync-trtx`, `wpt-sync-migraphx`, `wpt-sync-litert`, `wpt-sync-coreml`, `wpt-sync-coreml-npu`, `wpt-sync-cann` | Regenerate snapshots and expected-failure lists |
 | `webnn-chromedriver`, `test-webnn-wpt-chrome`, `test-webnn-wpt-chrome-headless` | Browser WebNN graph-build tests in Chrome; see [Browser WebNN](../integration/webnn-browser.md) |
 | `docs-api` | rustdoc with `-D warnings` |
 | `docs-capi` | Regenerate `rustnn.h` from `src/capi.rs` and build the C/C++ Doxygen reference into `target/doxygen/html/`; see [C and C++ API](../reference/c-api.md) |

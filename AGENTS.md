@@ -82,7 +82,7 @@ make build                      # cargo build
 make test                       # fmt, clippy -D warnings, cargo test, operator report drift check
 make test-wpt                   # WPT conformance on ONNX Runtime CPU (needs Node.js; fetches the corpus)
 make test-wpt-op OP=relu        # one operation; WPT_BACKEND=onnx|trtx|migraphx|litert|coreml selects a backend
-make test-wpt-trtx              # also test-wpt-migraphx, test-wpt-litert, test-wpt-coreml, test-wpt-burn-cpu
+make test-wpt-trtx              # also test-wpt-migraphx, test-wpt-litert, test-wpt-coreml, test-wpt-coreml-npu, test-wpt-burn-cpu
 make wpt-sync-onnx              # also wpt-sync-litert, wpt-sync-coreml, wpt-sync-trtx, wpt-sync-migraphx: regenerate baselines
 make docs-backend-ops           # regenerate the operator support report
 make docs-api                   # rustdoc with -D warnings

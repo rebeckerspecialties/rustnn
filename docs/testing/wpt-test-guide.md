@@ -40,6 +40,9 @@ make test-wpt-trtx
 make test-wpt-litert
 make test-wpt-coreml
 
+# The Neural Engine of this Mac: both compile routes, the tolerance of WPT, the tests of tests/wpt_proposed
+make test-wpt-coreml-npu
+
 # Compare the opt-in CoreML storage paths with the default baseline
 WPT_COREML_TENSOR_MODE=persistent make test-wpt-coreml
 WPT_COREML_TENSOR_MODE=backings make test-wpt-coreml
@@ -96,9 +99,10 @@ trtx::clamp::clamp_uint64_1D_tensor_with_bigint_max
 | `make test-wpt-cann` | Full suite on the CANN/HiAI NPU (cross-compiled for OHOS, run over `hdc`) |
 | `make test-wpt-litert` | Full suite, LiteRT backend |
 | `make test-wpt-coreml` | Full suite, CoreML backend (macOS); `make test-wpt-coreml-report` also writes the JSON report |
+| `make test-wpt-coreml-npu` | Full suite for a Neural Engine request, see [Neural Engine runs](#neural-engine-runs) |
 | `make test-wpt-op OP=<name>` | Filter trials by operation (e.g. `OP=add`, `OP=dequantize`); `WPT_BACKEND=<backend>` selects the backend |
 | `make test-wpt-report` | Full run with JSON/HTML reports even on failures; `WPT_BACKEND=onnx|trtx|litert|coreml` picks the backend |
-| `make wpt-sync-onnx`, `wpt-sync-litert`, `wpt-sync-coreml`, `wpt-sync-trtx`, `wpt-sync-cann` | Regenerate PASS snapshots and expected-failure lists against the pinned corpus |
+| `make wpt-sync-onnx`, `wpt-sync-litert`, `wpt-sync-coreml`, `wpt-sync-coreml-npu`, `wpt-sync-trtx`, `wpt-sync-cann` | Regenerate PASS snapshots and expected-failure lists against the pinned corpus |
 | `make test-wpt-tolerance` | Backend-independent tolerance regressions |
 | `make test-wpt-tolerance-parity` | Compare strict finite ULP metrics with the fetched upstream JavaScript helpers |
 
@@ -141,6 +145,21 @@ comparing policies:
 WPT_COREML_DEVICE=npu WPT_REPORT_JSON=reports/gelu-coreml-npu.json \
   make test-wpt-coreml TEST_FILTER=coreml::gelu
 ```
+
+### Neural Engine runs
+
+`make test-wpt-coreml` asks for the CPU and allows float16 results to be 0.01 off, so it does not see the errors of
+the Neural Engine. `make test-wpt-coreml-npu` runs the suite for a Neural Engine request with
+`WPT_STRICT_TOLERANCE=1`, once with the default compile route and once with `rust-export`, because Core ML gives the
+Neural Engine other approximations for a model from a file. Its known failures are
+`tests/wpt_conformance/coreml-npu_expected_failures.txt`, in addition to those of `coreml_expected_failures.txt`. It
+takes about a minute on an M4 Max and is not part of CI.
+
+Core ML runs a small graph from a file on the CPU, whatever the request. Nearly all WPT graphs are small, so the
+file route rarely reaches the Neural Engine with them. `tests/wpt_proposed/float16-activation-ranges.https.any.js`
+closes that gap. It evaluates `elu`, `gelu`, `sigmoid`, `softplus`, `tanh` and `input * sigmoid(input)` for every
+16th finite float16 value, alone and next to 64 matrix products that bring the graph to the Neural Engine. The file
+is written for WPT (same helpers, `?cpu`, `?gpu` and `?npu` variants) and is loaded through `WPT_EXTRA_DIR`.
 
 `WPT_COREML_TENSOR_MODE` is independent of the requested policy. Combine them
 to exercise persistent storage or output backings without resetting storage
@@ -234,6 +253,7 @@ make test-wpt-cann
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `WPT_DIR` | `.cache/wpt` | Path to WPT checkout |
+| `WPT_EXTRA_DIR` | (none) | Directory with further `.https.any.js` tests, such as `tests/wpt_proposed`. A file WPT has too is taken from WPT |
 | `WPT_BACKEND` | (all available) | Limit backend: `onnx`, `trtx`, `litert`, `coreml`, or `cann` |
 | `WPT_COREML_TENSOR_MODE` | `baseline` | CoreML-only storage mode: `baseline`, `persistent` (native inputs, copied outputs), or `backings` (also propose fixed-output backings); the corpus and tolerances are unchanged |
 | `WPT_COREML_DEVICE` | `cpu` | Requested CoreML policy: `cpu`, `gpu`, or `npu`; not measured execution placement |
@@ -376,6 +396,7 @@ warning into a hard failure. Regenerate against the pinned corpus with:
 make wpt-sync-onnx     # ONNX expected-failures
 make wpt-sync-litert   # LiteRT expected-failures
 make wpt-sync-coreml   # macOS: coreml expected-failures
+make wpt-sync-coreml-npu   # Mac with a Neural Engine: coreml-npu expected-failures
 make wpt-sync-trtx     # TensorRT expected-failures (requires an NVIDIA GPU)
 make wpt-sync-cann     # CANN expected-failures (requires a device)
 ```

@@ -5,6 +5,9 @@
  * Usage:
  *   node dump_corpus.mjs [--wpt-dir PATH]
  *
+ * WPT_EXTRA_DIR adds the files of another directory, for tests that are not in WPT yet. A file
+ * that WPT has too is taken from WPT.
+ *
  * Output: { "wptDir": "...", "cases": [ { "fileName", "operation", "name", "graph", "tolerance"? }, ... ] }
  */
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
@@ -63,10 +66,15 @@ function discoverConformanceFiles(wptDir) {
       `WPT conformance_tests not found at ${base}. Run: node scripts/fetch_wpt.mjs`
     );
   }
-  return readdirSync(base)
-    .filter((name) => name.endsWith('.https.any.js'))
-    .map((name) => path.join(base, name))
-    .sort();
+  const testFiles = (directory) =>
+    readdirSync(directory).filter((name) => name.endsWith('.https.any.js'));
+  const upstream = testFiles(base);
+  const extraDir = process.env.WPT_EXTRA_DIR;
+  const extra = extraDir ? testFiles(extraDir).filter((name) => !upstream.includes(name)) : [];
+  return [
+    ...upstream.map((name) => path.join(base, name)),
+    ...extra.map((name) => path.join(extraDir, name))
+  ].sort((a, b) => (path.basename(a) < path.basename(b) ? -1 : 1));
 }
 
 const opts = parseArgs(process.argv);

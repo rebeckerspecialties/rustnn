@@ -14,7 +14,7 @@ usage() {
     cat >&2 <<'EOF'
 Usage: scripts/update_expected_failures.sh <backend>
 
-  <backend>    onnx | trtx | migraphx | litert | coreml | cann | burn-cpu
+  <backend>    onnx | trtx | migraphx | litert | coreml | coreml-npu | cann | burn-cpu
 
 EOF
     exit 2
@@ -30,9 +30,13 @@ case "$BACKEND" in
     migraphx) MAKE_TARGET="test-wpt-migraphx" ;;
     litert) MAKE_TARGET="test-wpt-litert" ;;
     coreml) MAKE_TARGET="test-wpt-coreml" ;;
+    coreml-npu) MAKE_TARGET="test-wpt-coreml-npu" ;;
     cann)   MAKE_TARGET="test-wpt-cann"   ;;
     *)      usage ;;
 esac
+
+# The trial ids of a Neural Engine run start with the backend's name.
+TRIAL_PREFIX="${BACKEND%-npu}"
 
 PROJECT_DIR="$(dirname "$(cd "$(dirname "$0")" && pwd)")"
 EXPECTED="$PROJECT_DIR/tests/wpt_conformance/${BACKEND}_expected_failures.txt"
@@ -82,7 +86,7 @@ echo "pass totals: $(cat "$SUMMARY")"
 
 # ---- Extract failures from log ----
 
-sed -nE "s/^[[:space:]]{4,}(${BACKEND}::[^[:space:]]+).*/\1/p" "$WPT_LOG" | LC_ALL=C sort -u > "$FAILURES"
+sed -nE "s/^[[:space:]]{4,}(${TRIAL_PREFIX}::[^[:space:]]+).*/\1/p" "$WPT_LOG" | LC_ALL=C sort -u > "$FAILURES"
 num_failing=$(wc -l < "$FAILURES")
 
 # ---- Rebuild (or create) expected-failures.txt ----
@@ -90,16 +94,16 @@ num_failing=$(wc -l < "$FAILURES")
 
 if [ -f "$EXPECTED" ]; then
 
-    old_count=$(grep "^${BACKEND}::" "$BACKUP" 2>/dev/null | wc -l)
+    old_count=$(grep "^${TRIAL_PREFIX}::" "$BACKUP" 2>/dev/null | wc -l)
 
     grep '^#' "$BACKUP" > "$EXPECTED" 2>/dev/null || true
     cat "$FAILURES" >> "$EXPECTED"
 
-    new_count=$(grep "^${BACKEND}::" "$EXPECTED" 2>/dev/null | wc -l)
-    added_entries=$(comm -13 <(LC_ALL=C sort "$BACKUP" 2>/dev/null) "$EXPECTED" | grep "^${BACKEND}::" || true)
-    removed_entries=$(comm -23 <(LC_ALL=C sort "$BACKUP" 2>/dev/null) "$EXPECTED" | grep "^${BACKEND}::" || true)
-    added=$(printf '%s' "$added_entries" | grep -c '^'"${BACKEND}::" || true)
-    removed=$(printf '%s' "$removed_entries" | grep -c '^'"${BACKEND}::" || true)
+    new_count=$(grep "^${TRIAL_PREFIX}::" "$EXPECTED" 2>/dev/null | wc -l)
+    added_entries=$(comm -13 <(LC_ALL=C sort "$BACKUP" 2>/dev/null) "$EXPECTED" | grep "^${TRIAL_PREFIX}::" || true)
+    removed_entries=$(comm -23 <(LC_ALL=C sort "$BACKUP" 2>/dev/null) "$EXPECTED" | grep "^${TRIAL_PREFIX}::" || true)
+    added=$(printf '%s' "$added_entries" | grep -c '^'"${TRIAL_PREFIX}::" || true)
+    removed=$(printf '%s' "$removed_entries" | grep -c '^'"${TRIAL_PREFIX}::" || true)
 
     echo ""
     echo "=== Rebuilding expected failures ==="

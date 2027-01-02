@@ -1,0 +1,31 @@
+# Further failures of a Neural Engine request with the tolerance of WPT. Regenerate with
+# `make wpt-sync-coreml-npu` on a Mac with a Neural Engine.
+coreml::arg_min_max::argMax_float16_4D_tensor__axis_3__all_options
+coreml::arg_min_max::argMax_float16_4D_tensor__axis_3__options_keepDimensions_true
+coreml::arg_min_max::argMin_float16_4D_tensor__axis_0__all_options
+coreml::arg_min_max::argMin_float16_4D_tensor__axis_0__options_keepDimensions_true
+coreml::batch_normalization::batchNormalization_float16_5D_tensor_default_options
+coreml::cast_rounding::cast_float16_-__float32_exact_widening_shape__16_1_1__input
+coreml::cast_rounding::cast_float16_-__float32_exact_widening_shape__1_16_1_1__input
+coreml::cast_rounding::cast_float16_-__float32_exact_widening_shape__1_16_4_1__input
+coreml::cast_rounding::cast_float16_-__float32_exact_widening_shape__1_4_17__input
+coreml::exp::exp_float16_1D_tensor
+coreml::exp::exp_float16_2D_tensor
+coreml::exp::exp_float16_3D_tensor
+coreml::exp::exp_float16_4D_tensor
+coreml::exp::exp_float16_5D_tensor
+coreml::float16_transport::edge_pad_preserves_float16_subnormal_values
+coreml::gelu_negative_tails::gelu_float32_negative_tails_-10_constant
+coreml::gelu_negative_tails::gelu_float32_negative_tails_-10_runtime
+coreml::gelu_negative_tails::gelu_float32_negative_tails_-5_constant
+coreml::gelu_negative_tails::gelu_float32_negative_tails_-5_runtime
+coreml::gelu_negative_tails::gelu_float32_negative_tails_vector_constant
+coreml::gelu_negative_tails::gelu_float32_negative_tails_vector_runtime
+coreml::l2Pool2d::l2Pool2d_float16_4D_tensor_options_layout_nhwc
+coreml::l2Pool2d::l2Pool2d_float16_4D_tensor_options_padding
+coreml::l2Pool2d::l2Pool2d_float16_4D_tensor_options_strides
+coreml::l2Pool2d::l2Pool2d_float16_4D_tensor_options_windowDimensions
+coreml::round_even::roundEven_float16_3D_tensor
+coreml::round_even::roundEven_float16_4D_tensor
+coreml::round_even::roundEven_float16_negative_1D_tensor
+coreml::subgraph::batchNormalization_options_axis_0___gelu
