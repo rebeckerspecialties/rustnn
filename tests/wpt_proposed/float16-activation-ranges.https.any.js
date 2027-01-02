@@ -82,8 +82,10 @@ const activations = [
   {
     name: 'input * sigmoid',
     operators: [
-      {name: 'sigmoid', arguments: [{input: 'input'}], outputs: 'factor'},
-      {name: 'mul', arguments: [{a: 'input'}, {b: 'factor'}], outputs: 'output'},
+      // The helpers declare a graph input where it is used, so two operators cannot share it.
+      {name: 'identity', arguments: [{input: 'input'}], outputs: 'x'},
+      {name: 'sigmoid', arguments: [{input: 'x'}], outputs: 'factor'},
+      {name: 'mul', arguments: [{a: 'x'}, {b: 'factor'}], outputs: 'output'},
     ],
     exact: x => x * sigmoid(x),
   },
