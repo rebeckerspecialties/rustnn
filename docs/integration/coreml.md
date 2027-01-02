@@ -630,10 +630,15 @@ The remaining expected failures come from the platform rather than from missing 
   is lowered as reshape, pad of the second-to-last axis, reshape: Core ML's CPU padding kernel
   divides by that size and faults on Intel Macs (`src/converters/coreml_reflect_pad.rs`).
 - The `shape` extension operation is not lowered.
-- On the GPU, a large float16 model from a compiled file (the `RustExport` route or a compiled URL) can fail
-  at its first dispatch with "Failed to add operation to E5 stream". It varies from one process to the next:
-  on an M4 Max (macOS 27.3.1), 4 of 16 runs of a layer with 2.1 GB of weights failed, and none of 20 with the
-  in-memory route, which is the default.
+- On the GPU, a model from a compiled file (the `RustExport` route, a compiled URL, the compiled-bundle cache
+  or a carried state) can fail at its first dispatch with "Failed to add operation to E5 stream", or end the
+  process, while the disk is nearly full. Core ML writes its GPU program to `com.apple.e5rt.e5bundlecache`
+  under the `Library/Caches` of the process and opens it again by path before the first prediction. The system
+  deletes such files to make room, and Core ML does not notice every loss in that time. Predicting again with the
+  same model fails too; build the graph again. On an M4 Max (macOS 27.3.1) with little free space, 4 of 16 runs
+  of a layer with 2.1 GB of weights failed. On an iPhone 12, 37 loads of up to 268 MB worked, and the process
+  ended when a test deleted the files 1 to 10 ms after they appeared. The in-memory route, which is the default on
+  the GPU, does not write these files, and a Neural Engine request worked without them.
 
 See the [WPT conformance dashboard](https://rustnn.github.io/rustnn/wpt-conformance/) for the
 current per-operation status.
