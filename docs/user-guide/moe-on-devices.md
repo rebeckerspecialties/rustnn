@@ -132,6 +132,17 @@ The Neural Engine runs `w8`, the GPU float16:
   thread while it loads the graph. The whole run took 20 s for OLMoE and 52 s for Raon-1-mini, against 3 and 5 s
   in float16.
 
+One token on the Neural Engine with `--rewrite`, `w8`, with Core ML's own functions and with the
+[accurate ones of rustnn](../integration/coreml.md#float16-precision). Mean time and the energy of the Neural
+Engine by the kernel's counters, without processor (0.3 mJ or less) and memory, 2027-01-02, Low Power Mode, two
+processes in turn with a game beside them, so the times are not those of the table above:
+
+| Model | Core ML's functions | Correct | rustnn's functions | Correct |
+|---|---|---|---|---|
+| OLMoE | 4.1 / 4.3 ms, 2.9 / 2.8 mJ | no, 1.5% off | 4.4 / 4.4 ms, 2.9 / 3.1 mJ | yes |
+| Raon-1-mini | 11.1 / 11.1 ms, 8.4 / 7.9 mJ | yes | 11.2 / 11.2 ms, 8.6 / 8.3 mJ | yes |
+| Clef-2 | 8.2 / 8.3 ms, 5.8 / 5.9 mJ | no, 1.4% off | 8.6 / 8.7 ms, 6.6 / 6.1 mJ | yes |
+
 `graph-gather-matmul` against `graph-dense-all` by the share of the matrices that the tokens read (tokens times
 k, divided by the experts), float16, 2027-01-02, p50 in ms of one process:
 
@@ -179,6 +190,20 @@ equal the float32 reference to the end. Those runs are from before rustnn
 [computed `sigmoid` accurately](../integration/coreml.md#float16-precision) on the Neural Engine. With it, a
 token takes 16.3 to 16.8 ms (High Power Mode). The tokens then equal `expected.json` in turns 1 and 3 and
 the float32 reference in turn 2, all to the end.
+
+The processor energy leaves out the Neural Engine, which uses most of it. Energy by the kernel's counters for
+processor and Neural Engine, without the memory, on 2027-01-02 in Low Power Mode, `--sustain 15`, five
+processes for each of the first two rows and two for the last. The first two ran in turn, and a game ran beside
+all of them, so compare the rows with each other and not with the table above:
+
+| Run | Per token | Neural Engine | Processor |
+|---|---|---|---|
+| `graph-decoder`, Core ML's own `sigmoid` | 25.8 to 26.3 ms | 752 to 768 mW, 19.4 to 20.0 mJ per token | 0.7 to 0.8 mJ per token |
+| `graph-decoder`, rustnn's accurate `sigmoid` | 26.5 to 28.2 ms | 787 to 822 mW, 21.6 to 22.2 mJ per token | 0.7 to 0.8 mJ per token |
+| CPU kernel, `--threads 2` | 56.5 to 59.0 ms | 0 | 13.3 to 14.2 mJ per token |
+
+By the medians the accurate `sigmoid` makes a token 2% slower and takes 10% more energy. In this mode the
+processor runs at low clocks: the kernel needed less energy per token than the Neural Engine, at half the speed.
 
 Every layer of the last row of the first table is within its limits when it is replayed on the traced inputs (relative error
 1.4e-3, no unexplained expert), so its tokens differ through float16 rounding that adds up over the
