@@ -76,6 +76,32 @@ int rustnn_coreml_compile(void *model_url, void **out_url, char *err, size_t err
 #endif
 }
 
+// The error Core ML finds in the program of a compiled model, or nil.
+//
+// Loading an invalid program fails with an error for the CPU and the GPU. For the Neural Engine,
+// Core ML (macOS 27.3.1) dereferences the program it could not read and ends the process.
+// Reading the structure checks the program alone: 12 ms, also with 2 GB of weights.
+static NSString *rustnn_invalid_program(NSURL *compiled_url, MLModelConfiguration *config) {
+    if (config.computeUnits == MLComputeUnitsCPUOnly ||
+        config.computeUnits == MLComputeUnitsCPUAndGPU) {
+        return nil;
+    }
+    if (@available(macOS 14.4, iOS 17.4, tvOS 17.4, watchOS 10.4, *)) {
+        __block NSString *message = nil;
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        [MLModelStructure loadContentsOfURL:compiled_url
+                          completionHandler:^(MLModelStructure *structure, NSError *error) {
+                              if (structure == nil) {
+                                  message = error.localizedDescription ?: @"invalid program";
+                              }
+                              dispatch_semaphore_signal(done);
+                          }];
+        dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+        return message;
+    }
+    return nil;
+}
+
 // Load an MLModel from a compiled URL with the given configuration. On success
 // `*out_model` is a RETAINED MLModel; the caller owns it and must release it
 // when done (see the ownership note on `rustnn_coreml_compile`).
@@ -83,6 +109,12 @@ int rustnn_coreml_load(void *compiled_url, void *config, void **out_model, char 
                        size_t err_len) {
     *out_model = NULL;
     @try {
+        NSString *invalid = rustnn_invalid_program((__bridge NSURL *)compiled_url,
+                                                   (__bridge MLModelConfiguration *)config);
+        if (invalid != nil) {
+            rustnn_copy_err(err, err_len, invalid);
+            return 1;
+        }
         NSError *nserr = nil;
         MLModel *model = [MLModel modelWithContentsOfURL:(__bridge NSURL *)compiled_url
                                            configuration:(__bridge MLModelConfiguration *)config

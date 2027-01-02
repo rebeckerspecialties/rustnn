@@ -14,7 +14,8 @@ use rustnn::mlcontext::{
     MLNamedOperands, MLNamedTensors, MLOperandDescriptor, MLPowerPreference, MLTensorDescriptor,
     RustNNOptions,
 };
-use rustnn::operator_enums::MLOperandDataType;
+use rustnn::operator_enums::{MLOperandDataType, MLPaddingMode};
+use rustnn::operator_options::MLPadOptions;
 use rustnn::{ConverterRegistry, GraphInfo};
 
 const INPUT: [f32; 4] = [0.5, -1.25, 3.0, -0.0625];
@@ -178,6 +179,43 @@ fn rust_export_route_keeps_constant_copies_off_the_url_loader() {
         let mut actual = [0f32; 24];
         context.read_tensor(&tensor, &mut actual).unwrap();
         assert_eq!(actual.to_vec(), values, "{route:?}");
+    }
+}
+
+#[test]
+fn a_program_core_ml_rejects_is_an_error_for_every_device() {
+    // Core ML pads at most two dimensions with their edge values. Loading such a program for
+    // the Neural Engine ends the process, where a CPU or GPU load returns an error.
+    for (accelerated, preference) in [
+        (false, MLPowerPreference::Default),
+        (true, MLPowerPreference::HighPerformance),
+        (true, MLPowerPreference::LowPower),
+    ] {
+        let mut options = RustNNOptions::default();
+        options.coreml.compile_route = CoremlCompileRoute::RustExport;
+        let mut context = MLContext::create(
+            &MLContextOptions::new(preference, accelerated)
+                .with_rustnn_backend_hint(Backend::Coreml)
+                .with_rustnn_options(options),
+        )
+        .unwrap();
+        let mut builder = MLGraphBuilder::new(&mut context).unwrap();
+        let descriptor = MLOperandDescriptor::new(MLOperandDataType::Float32, vec![2, 2, 2, 2]);
+        let input = builder.input("input", &descriptor).unwrap();
+        let edge = MLPadOptions {
+            mode: MLPaddingMode::Edge,
+            ..Default::default()
+        };
+        let output = builder
+            .pad_with_options(input, vec![1; 4], vec![1; 4], edge)
+            .unwrap();
+        let Err(error) = builder.build(&MLNamedOperands::from([("output", output)])) else {
+            panic!("{preference:?}: Core ML accepted the program");
+        };
+        assert!(
+            error.to_string().contains("load failed"),
+            "{preference:?}: {error}"
+        );
     }
 }
 

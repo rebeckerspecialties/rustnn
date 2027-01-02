@@ -497,6 +497,11 @@ on some hosts the float16 `gru` and `lstm` trials fail the same way. Use
 through URL compilation and passes the WPT corpus on it. The WPT harness selects the route
 with `WPT_COREML_COMPILE_ROUTE=auto|native|rust-export`.
 
+A load that may use the Neural Engine first reads the compiled program with `MLModelStructure` (macOS 14.4,
+iOS and tvOS 17.4, watchOS 10.4). Core ML ends the process there for a program it rejects, such as an edge
+`pad` of more than two dimensions, where a CPU or GPU load returns an error. With the check, every load returns
+the error.
+
 One class of program never goes through the exporter: an input-free program whose outputs
 are all copies of constants (for example `transpose` of a constant with default options).
 BNNS can crash on such a program when it is loaded from any URL, so `RustExport` loads it as
