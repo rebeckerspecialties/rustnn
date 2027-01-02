@@ -266,6 +266,25 @@ fn shim_error_to_string(buffer: &[u8]) -> String {
     String::from_utf8_lossy(&buffer[..end]).into_owned()
 }
 
+/// Why a prediction failed, with the remedy where Core ML's own message names none.
+///
+/// The system can delete the GPU program of a model from a file while the disk is nearly full (see
+/// `rustnn_coreml_load` in `coreml_shim.mm`). The message then only speaks of Core ML's engine. A
+/// model from memory has no such file.
+fn prediction_failure(error: &[u8], backing: &CoremlModelBacking) -> String {
+    let error = shim_error_to_string(error);
+    let hint = if error.contains("E5 stream")
+        && !matches!(backing, CoremlModelBacking::InMemory { .. })
+    {
+        ". This can mean that the disk is nearly full and the system deleted the compiled program \
+         of the graph. Free some disk space and build the graph again; dispatching this one again \
+         fails too"
+    } else {
+        ""
+    };
+    format!("prediction failed: {error}{hint}")
+}
+
 /// Input tensor for the one-shot CoreML executors.
 ///
 /// Values are numerically converted to the model's native input type. This f32
@@ -1101,7 +1120,7 @@ pub(crate) fn run_coreml_bytes(
         };
         if status != 0 || output_provider.is_null() {
             return Err(GraphError::CoremlRuntimeFailed {
-                reason: format!("prediction failed: {}", shim_error_to_string(&error)),
+                reason: prediction_failure(&error, &model.backing),
             });
         }
         // `rustnn_coreml_predict` (coreml_shim.mm) hands back `output_provider`
@@ -2872,6 +2891,29 @@ mod dtype_storage_tests {
 mod checked_attempt_tests {
     use super::*;
     use crate::graph::DynamicDimension;
+
+    /// A graph from a file whose compiled GPU program was deleted says how to recover.
+    #[test]
+    fn a_lost_gpu_program_is_reported_with_its_remedy() {
+        // The text of Core ML on macOS 27.3.
+        let lost =
+            b"NSGenericException: Failed to add operation to E5 stream. E5RT: MPSGraph tensor \
+                     shape is missing or has unexpected rank (expected 2, got 0) (2)\0\0";
+        let from_file = CoremlModelBacking::Persistent;
+        let in_memory = CoremlModelBacking::InMemory {
+            asset: ptr::null_mut(),
+            specification_data: ptr::null_mut(),
+            weights_data: None,
+        };
+        let text = prediction_failure(lost, &from_file);
+        assert!(text.starts_with("prediction failed: NSGenericException: Failed to add"));
+        assert!(text.contains("disk is nearly full") && text.contains("build the graph again"));
+        assert!(!prediction_failure(lost, &in_memory).contains("disk"));
+        assert_eq!(
+            prediction_failure(b"shape mismatch\0", &from_file),
+            "prediction failed: shape mismatch"
+        );
+    }
 
     #[test]
     fn url_constant_storage_is_bounded_by_referenced_bytes_not_unrelated_weights() {

@@ -538,10 +538,7 @@ pub(crate) fn run_coreml_tensors(
             ),
         };
         if status != 0 || output_provider.is_null() {
-            return Err(failed(format!(
-                "prediction failed: {}",
-                shim_error_to_string(&error)
-            )));
+            return Err(failed(prediction_failure(&error, &model.backing)));
         }
         let _output_guard = ReleaseOnDrop(output_provider);
         let mut result = HashMap::new();
