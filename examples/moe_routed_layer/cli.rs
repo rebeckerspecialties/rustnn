@@ -1143,7 +1143,7 @@ mod tests {
         }
     }
 
-    /// Core ML's `sigmoid` put this layer 1% off on the Neural Engine of an M4 Max.
+    /// The Neural Engine's own SiLU put this layer 1% off on an M4 Max.
     #[test]
     #[cfg(all(
         target_os = "macos",

@@ -147,9 +147,10 @@ The decoder on the Neural Engine and the CPU kernel, both from 8-bit weights, tw
 | CPU kernel, 16 threads (the default here) | 13.3 to 14.4 ms | 43 to 50 ms | 175 to 191 mJ |
 
 The decoder's tokens equal `expected.json` in turns 1 and 3. In turn 2 they leave it after 27 of 45 and
-equal the float32 reference to the end. The decoder's times above are from before its experts computed
-`x / (1 + exp(-x))` [in place of `sigmoid`](../integration/coreml.md#float16-precision). In Low Power Mode
-that took a token from 20.0 to 20.3 ms to 20.7 to 21.2 ms.
+equal the float32 reference to the end. Those runs are from before rustnn
+[computed `sigmoid` accurately](../integration/coreml.md#float16-precision) on the Neural Engine. With it, a
+token takes 16.3 to 16.8 ms (High Power Mode). The tokens then equal `expected.json` in turns 1 and 3 and
+the float32 reference in turn 2, all to the end.
 
 Every layer of the last row of the first table is within its limits when it is replayed on the traced inputs (relative error
 1.4e-3, no unexplained expert), so its tokens differ through float16 rounding that adds up over the
@@ -287,9 +288,10 @@ graphs are built:
 | D, 2 layers per graph | 58 to 59 ms | 6.4 to 7.2 ms | 7.3 to 8.1 mJ | 282 / 278 MB | 82 MB | 1342 MB |
 | B, 2 threads | 21 to 23 ms | 32 to 34 ms | 77 to 94 mJ | 39 MB | 28 MB | 0 |
 
-The times of D here and below are from before its experts computed `x / (1 + exp(-x))`
-[in place of `sigmoid`](../integration/coreml.md#float16-precision). With it, 6 layers per graph take 52.3 to
-53.6 ms per token, 4.3 to 4.7 ms of it on the processor.
+The times of D here and below are from before rustnn
+[computed `sigmoid` accurately](../integration/coreml.md#float16-precision) on the Neural Engine. With the same
+formula written out in the graph, 6 layers per graph take 52.3 to 53.6 ms per token, 4.3 to 4.7 ms of it on
+the processor.
 
 The first token after 18 new prompt tokens takes 149 to 170 ms with D, and after 40 new ones 245 to 286 ms:
 a pass takes as long for 8 tokens as for one. The graphs are ready 70 to 78 s after the first launch of a new

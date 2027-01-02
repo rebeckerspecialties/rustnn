@@ -487,17 +487,16 @@ fn router(
     })
 }
 
-/// [`Activation::apply`] of `gated` and `raised`. `sigmoid` multiplies its first operand by the
-/// sigmoid of its second.
+/// [`Activation::apply`] of `gated` and `raised`.
 fn activated(
     builder: &mut MLGraphBuilder,
     precision: Precision,
     activation: Activation,
     [gated, raised]: [MLOperand; 2],
-    sigmoid: impl FnOnce(&mut MLGraphBuilder, MLOperand, MLOperand) -> Result<MLOperand>,
 ) -> Result<MLOperand> {
+    let sigmoid = builder.sigmoid(gated)?;
     let Activation::SituGlu { gate, up } = activation else {
-        let silu = sigmoid(builder, gated, gated)?;
+        let silu = builder.mul(gated, sigmoid)?;
         return Ok(builder.mul(silu, raised)?);
     };
     // bound * tanh(values / bound)
@@ -509,7 +508,7 @@ fn activated(
         Ok(builder.mul(tanh, bound)?)
     };
     let (bounded_gate, bounded_up) = (bounded(gated, gate)?, bounded(raised, up)?);
-    let opened = sigmoid(builder, bounded_gate, gated)?;
+    let opened = builder.mul(bounded_gate, sigmoid)?;
     Ok(builder.mul(opened, bounded_up)?)
 }
 
@@ -523,11 +522,7 @@ fn expert_ffn(
 ) -> Result<MLOperand> {
     let gated = builder.matmul(rows, gate)?;
     let raised = builder.matmul(rows, up)?;
-    let both = [gated, raised];
-    let hidden = activated(builder, precision, activation, both, |builder, by, x| {
-        let sigmoid = builder.sigmoid(x)?;
-        Ok(builder.mul(by, sigmoid)?)
-    })?;
+    let hidden = activated(builder, precision, activation, [gated, raised])?;
     Ok(builder.matmul(hidden, down)?)
 }
 
@@ -970,25 +965,6 @@ fn dense_filter(
     precision.weight(builder, &shape, &scales, &filter)
 }
 
-/// `values / (1 + exp(-x))`, which is `values * sigmoid(x)`.
-///
-/// The Neural Engine approximates `sigmoid` coarsely: an M4 Max returns values up to 0.03 off near
-/// 0.5, which put the output of a trained layer 2% off. It computes `exp` and the division to
-/// float16 accuracy. Where `exp` overflows float16, below -11, the quotient is 0 and the exact
-/// `sigmoid` is below 2e-5.
-pub fn times_sigmoid(
-    builder: &mut MLGraphBuilder,
-    precision: Precision,
-    values: MLOperand,
-    x: MLOperand,
-) -> Result<MLOperand> {
-    let one = precision.constant(builder, &[1, 1, 1, 1], &[1.0])?;
-    let negative = builder.neg(x)?;
-    let exp = builder.exp(negative)?;
-    let divisor = builder.add(exp, one)?;
-    Ok(builder.div(values, divisor)?)
-}
-
 /// `[tokens, dim]` to one column of `dim` channels per token.
 fn as_columns(
     builder: &mut MLGraphBuilder,
@@ -1009,9 +985,7 @@ fn conv_experts(
     [gate, up, down]: [MLOperand; 3],
 ) -> Result<MLOperand> {
     let both = [builder.conv2d(columns, gate)?, builder.conv2d(columns, up)?];
-    let hidden = activated(builder, precision, activation, both, |builder, by, x| {
-        times_sigmoid(builder, precision, by, x)
-    })?;
+    let hidden = activated(builder, precision, activation, both)?;
     let per_expert = MLConv2dOptions {
         groups: count as u32,
         ..Default::default()

@@ -27,7 +27,7 @@ use rustnn::mlgraphbuilder::MLGraphBuilder;
 use rustnn::operator_options::{MLClampOptions, MLReduceOptions, MLTransposeOptions};
 use serde_json::json;
 
-use super::graphs::{Precision, dequantized, dims, tensor, times_sigmoid};
+use super::graphs::{Precision, dequantized, dims, tensor};
 use super::{Config, DecoderLayer, Granite, MappedMoe, Matrix, Moe, le_f32};
 
 /// Subtracted from the logits of unselected experts and from the scores of hidden positions.
@@ -377,7 +377,8 @@ fn experts(
         let count = block.min(experts - first);
         let (gate, up, down) = expert_filters(builder, moe, first, count)?;
         let gated = builder.conv2d(x, gate)?;
-        let silu = times_sigmoid(builder, Precision::F16, gated, gated)?;
+        let sigmoid = builder.sigmoid(gated)?;
+        let silu = builder.mul(gated, sigmoid)?;
         let raised = builder.conv2d(x, up)?;
         let mixed = builder.mul(silu, raised)?;
         let mixed = builder.reshape(mixed, dims(&[1, count, hidden, tokens]))?;
