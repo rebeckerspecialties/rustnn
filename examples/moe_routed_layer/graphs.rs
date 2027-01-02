@@ -153,6 +153,10 @@ pub struct Target {
     /// (CoreML).
     #[arg(long)]
     pub surfaces: bool,
+    /// Let rustnn compute expert layers in the form that suits the device, instead of the form of
+    /// the strategy (CoreML).
+    #[arg(long)]
+    pub rewrite: bool,
     /// Keep `past_*`/`present_*` pairs of a graph inside the CoreML model.
     #[arg(skip)]
     pub carry_state: bool,
@@ -180,6 +184,7 @@ impl Target {
         rustnn.coreml.reuse_tensor_storage = true;
         rustnn.coreml.output_backings = true;
         rustnn.coreml.surface_tensors = self.surfaces;
+        rustnn.coreml.rewrite_expert_layers = self.rewrite;
         rustnn.coreml.compile_route = match self.route.as_str() {
             "auto" => CoremlCompileRoute::Auto,
             "native" => CoremlCompileRoute::Native,

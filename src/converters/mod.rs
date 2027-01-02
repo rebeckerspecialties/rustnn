@@ -30,6 +30,8 @@ pub(crate) mod coreml_names;
 mod coreml_reflect_pad;
 #[cfg(feature = "coreml-converter")]
 pub mod coreml_state;
+#[cfg(any(feature = "coreml-runtime", test))]
+pub(crate) mod expert_layers;
 #[cfg(feature = "litert-converter")]
 pub mod litert;
 #[cfg(feature = "onnx-converter")]

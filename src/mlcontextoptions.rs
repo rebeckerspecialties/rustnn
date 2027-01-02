@@ -307,6 +307,10 @@ pub struct CoremlOptions {
     /// Compile step. Defaults to [`CoremlCompileRoute::Auto`], which keeps the native
     /// compiler wherever it exists.
     pub compile_route: CoremlCompileRoute,
+    /// Compute the expert layers of a mixture-of-experts model in the form that suits the
+    /// requested device, whichever form the graph spells out. Defaults to true. See "Expert
+    /// layers" in the CoreML integration guide.
+    pub rewrite_expert_layers: bool,
 
     // Compiled-bundle cache (see "Compiled-bundle cache" in the CoreML integration guide).
     /// Directory of the compiled-bundle cache; `None` (the default) disables it.
@@ -359,6 +363,7 @@ impl Default for CoremlOptions {
             output_backings: true,
             float16_precision: CoremlFloat16Precision::Native,
             compile_route: CoremlCompileRoute::Auto,
+            rewrite_expert_layers: true,
             compiled_bundle_cache: None,
             carried_state_pairs: Vec::new(),
             carry_state_automatically: false,

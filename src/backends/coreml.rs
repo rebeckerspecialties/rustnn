@@ -17,6 +17,7 @@ use crate::GraphInfo;
 use crate::backend_selection::DeviceType;
 use crate::converters::CoremlMlProgramConverter;
 use crate::converters::coreml_state::carried_state_pairs;
+use crate::converters::expert_layers::{self, ExpertLayer, Form};
 use crate::error::Error;
 use crate::executors::coreml::{
     BundleCacheRequest, CompiledCoremlModel, CoremlByteInput, CoremlState, CoremlTensorBinding,
@@ -110,6 +111,38 @@ impl fmt::Debug for CoremlGraph {
     }
 }
 
+/// The form of an expert layer for a request for `device`, from measurements on an M4 Max with
+/// layers of three published models of 64 to 256 experts. The GPU and the CPU get the fastest one,
+/// the Neural Engine the one that runs there: Core ML computes the others on the CPU.
+fn expert_form(
+    layer: &ExpertLayer,
+    device: DeviceType,
+    float16_precision: CoremlFloat16Precision,
+) -> Form {
+    // Float32 and the exact lowering of float16 do not run on the Neural Engine.
+    let on_neural_engine = device == DeviceType::Npu
+        && !cfg!(all(target_os = "macos", target_arch = "x86_64"))
+        && layer.data_type == DataType::Float16
+        && float16_precision == CoremlFloat16Precision::Native;
+    if on_neural_engine {
+        return Form::Convolutions {
+            // Filters of 15.9 to 16 MiB take four to eight times as long as those of 15.75 or
+            // 16.25 MiB; smaller ones cost nothing.
+            largest_filter: 12 << 20,
+            // The largest dimension that the Neural Engine accepts.
+            most_channels: 16384,
+        };
+    }
+    // The matrices that `Form::Chosen` reads, against those of `Form::All`. The GPU multiplies
+    // faster than it copies them, so it breaks even at 30%.
+    let read = layer.tokens * layer.k;
+    let few = match device {
+        DeviceType::Gpu => read * 10 < layer.experts * 3,
+        _ => read <= layer.experts,
+    };
+    if few { Form::Chosen } else { Form::All }
+}
+
 pub(crate) struct CoremlBuilder {
     device_type: DeviceType,
     options: CoremlOptions,
@@ -125,7 +158,12 @@ impl fmt::Debug for CoremlBuilder {
 }
 
 impl<'context, 'builder> MLBackendBuilder<'context, 'builder> for CoremlBuilder {
-    fn build(&mut self, graph_info: GraphInfo) -> crate::error::Result<MLGraph<'context>> {
+    fn build(&mut self, mut graph_info: GraphInfo) -> crate::error::Result<MLGraph<'context>> {
+        if self.options.rewrite_expert_layers {
+            expert_layers::rewrite(&mut graph_info, |layer| {
+                expert_form(layer, self.device_type, self.options.float16_precision)
+            });
+        }
         let output_backings_eligible = supports_output_backings(&graph_info);
         let float16_precision = self.options.float16_precision;
         let compile_route = self.options.compile_route;

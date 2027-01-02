@@ -183,6 +183,54 @@ lists what is recognized.
   8-bit weights.
 - With `float16_precision = Exact`, a graph with float16 operands keeps the literal chain.
 
+## Expert layers
+
+A mixture-of-experts layer computes, for every token, a weighted sum over the few experts that `topK`
+chose. WebNN has no operation for it, and the fastest way to write it depends on the device. rustnn finds
+such layers in a graph and computes each in the form that suits the requested device:
+
+| Device | Form |
+|---|---|
+| Neural Engine, float16 | Every expert as convolutions with the experts side by side in the channels, at most 12 MiB per filter, and weight 0 for those not chosen |
+| GPU | Up to 30% of the matrices: `gather` those of the chosen experts for every token. Above: every expert, then `gatherElements` |
+| CPU, and float32 or `Exact` float16 for the Neural Engine | The same two forms, up to 100% |
+
+The share is the tokens times the experts per token, divided by the number of experts.
+
+A graph can gather the matrices (`gather` on axis 0 of `[experts, inputs, outputs]` or
+`[experts, outputs, inputs]`), or compute every expert and select with `gatherElements` or with weights
+that `scatterElements` put over zeros. The expert can be any combination of products with its own matrices
+and elementwise functions, the router is free, and a shared expert stays as written. The matrices must be
+constants or `dequantizeLinear` of constants, the tokens one static dimension. Any other graph is converted
+as written, for example if it reads a value from inside the layer, or if the ids do not come from a `topK`
+over all experts. That includes three ways to write a layer: a separate subgraph for each expert, ids that
+were flattened to one dimension, and a bias per expert.
+
+Layers of three published models with 64 to 256 experts, written with `gather` and 8-bit weights, on a
+Neural Engine request of an M4 Max (macOS 27.3.1), p50 in ms of two processes:
+
+| Model | As written, 1 token | 16 tokens | Rewritten, 1 token | 16 tokens |
+|---|---|---|---|---|
+| OLMoE-1B-7B | 3.7 | 60.5 | 3.6 / 3.5 | 4.0 / 4.0 |
+| Raon-1-mini | 3.9 | 61.9 | 9.2 / 9.1 | 12.4 / 12.4 |
+| Clef-2 | 2.2 | 31.1 | 7.0 / 6.9 | 8.1 / 8.3 |
+
+The written form ran in one process. Core ML computes its experts on the CPU, also for a Neural Engine
+request, and that is faster for a single token of Raon-1-mini and Clef-2. The rewritten layer leaves the CPU
+free: for one token of OLMoE it used 0.2 ms of CPU time instead of 1.8 ms, the process held 1.4 GB instead
+of 2.3 to 2.4 GB, and the build took 1.3 s of CPU time instead of 29 s. An application that wants the
+shortest time for single tokens requests the GPU or the CPU.
+
+On an iPhone 12, the same layer of OLMoE takes 12.9 / 12.5 ms for one token and 16.1 / 16.0 ms for 16 on a
+Neural Engine request, as fast as when the graph is written with convolutions.
+
+On the GPU, a rewritten layer takes the time of the form it gets
+([measurements](../user-guide/moe-on-devices.md#a-layer-of-a-published-model)).
+
+The results differ from the written form by rounding. Rearranging the weights for the Neural Engine takes
+about 2 s per GB when the graph is built. `RustNNOptions.coreml.rewrite_expert_layers = false` keeps every
+graph as written.
+
 ## Compiled-bundle cache
 
 `MLModel.compileModel` is the slow step of a build on small devices: tens of seconds for a
@@ -568,6 +616,10 @@ The remaining expected failures come from the platform rather than from missing 
   is lowered as reshape, pad of the second-to-last axis, reshape: Core ML's CPU padding kernel
   divides by that size and faults on Intel Macs (`src/converters/coreml_reflect_pad.rs`).
 - The `shape` extension operation is not lowered.
+- On the GPU, a large float16 model from a compiled file (the `RustExport` route or a compiled URL) can fail
+  at its first dispatch with "Failed to add operation to E5 stream". It varies from one process to the next:
+  on an M4 Max (macOS 27.3.1), 4 of 16 runs of a layer with 2.1 GB of weights failed, and none of 20 with the
+  in-memory route, which is the default.
 
 See the [WPT conformance dashboard](https://rustnn.github.io/rustnn/wpt-conformance/) for the
 current per-operation status.

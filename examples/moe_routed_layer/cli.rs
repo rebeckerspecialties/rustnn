@@ -683,6 +683,7 @@ fn run(args: &Args) -> Result<Value> {
         "device_type": format!("{:?}", context.rustnn_device_type()),
         "device_hint": args.target.device,
         "route": args.target.route,
+        "rewrite": args.target.rewrite,
         "target": format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS),
         "debug_build": cfg!(debug_assertions),
         "precision": precision.name(),

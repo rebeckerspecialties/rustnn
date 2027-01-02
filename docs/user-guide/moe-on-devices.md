@@ -86,6 +86,9 @@ python3 scripts/moe_layer_from_checkpoint.py --config OLMoE-1B-7B-0924/config.js
 make benchmark-moe MOE_BACKEND=coreml MOE_ARGS="--layer target/moe-olmoe/layer.safetensors --device npu --precision w8 --route export --tokens 16 --strategies graph-dense-conv,graph-dense-conv:1040"
 ```
 
+Every strategy runs as it is written. With `--rewrite`, rustnn computes the layer in
+[the form for the device](../integration/coreml.md#expert-layers) instead, whichever strategy is named.
+
 The script knows the first expert layer of these models. Run on the same weights, their published PyTorch
 code chooses the same experts for the 64 tokens and returns the same output within 5e-7 (all tokens of OLMoE,
 the first 8 of the other two):
@@ -114,10 +117,13 @@ The Neural Engine runs `w8`, the GPU float16:
 - The time of the Neural Engine follows the size of the whole layer, about 115 GB of weights per second, not
   the number of chosen experts. On the GPU, reading only the chosen experts is faster for one token, and
   evaluating all of them for 16.
-- The Neural Engine of the M4 Max reads the filters of some expert sizes several times slower than those of
-  their neighbours. Without the zeros that widen the hidden vector, OLMoE takes 18.0 ms and Raon-1-mini 41.6 ms
-  for one token. Clef-2 gains nothing from them: 7.1 ms with 528 hidden values. The zeros do not change the
-  result.
+- The Neural Engine of the M4 Max reads a filter of 15.9 to 16 MiB four to eight times slower than one of 15.75
+  or 16.25 MiB. The strategy makes such filters for OLMoE and Raon-1-mini: without the zeros that `:1040` and
+  `:1120` add to the hidden vector, one token takes 18.0 and 41.6 ms. Clef-2 gains nothing from them: 7.1 ms with
+  528 hidden values. The zeros do not change the result. `--rewrite` needs none, because it keeps each filter
+  within 12 MiB.
+- Reading the chosen experts costs more with every token, and evaluating all of them hardly does. The table below
+  shows where they cross.
 - The memory of a GPU run depends on the [compile route](../integration/coreml.md#compile-routes). For one token
   with `graph-gather-matmul` the process holds, for 0.8, 2.1 and 1.6 GB of float16 weights in the order of the
   table, 7.0, 18.2 and 13.7 GB with `--route auto`, and 3.0, 8.9 and 6.7 GB with `--route export`, which is not
@@ -125,6 +131,28 @@ The Neural Engine runs `w8`, the GPU float16:
 - `w8` on the GPU is for small layers: with `--route auto` Core ML widens the weights on one processor
   thread while it loads the graph. The whole run took 20 s for OLMoE and 52 s for Raon-1-mini, against 3 and 5 s
   in float16.
+
+`graph-gather-matmul` against `graph-dense-all` by the share of the matrices that the tokens read (tokens times
+k, divided by the experts), float16, 2027-01-02, p50 in ms of one process:
+
+| Model | Tokens | Share | GPU, chosen / all | CPU, chosen / all |
+|---|---|---|---|---|
+| OLMoE | 1 | 13% | 1.1 / 2.1 | 28 / 37 |
+| | 2 | 25% | 1.8 / 2.1 | 34 / 57 |
+| | 4 | 50% | 3.4 / 2.2 | |
+| | 8 | 100% | 6.9 / 2.3 | 60 / 59 |
+| | 16 | 200% | 10.6 / 2.6 | 97 / 59 |
+| Raon-1-mini | 1 | 5% | 1.2 / 4.7 | 71 / 146 |
+| | 4 | 19% | 3.6 / 5.9 | |
+| | 8 | 38% | 8.0 / 6.5 | |
+| | 20 | 94% | | 205 / 198 |
+| Clef-2 | 1 | 3% | 0.8 / 3.6 | 50 / 71 |
+| | 4 | 13% | 2.0 / 4.3 | |
+| | 8 | 25% | 3.9 / 4.9 | 66 / 116 |
+| | 32 | 100% | | 120 / 164 |
+
+The GPU breaks even at about 30%, the CPU at about 100%. rustnn's
+[rewrite of expert layers](../integration/coreml.md#expert-layers) uses these limits.
 
 ### Reference: the Granite model on a MacBook Pro M4 Max
 
@@ -356,7 +384,12 @@ weights, 2027-01-01, `w8`, two launches each:
 | NPU | `graph-dense-conv` | 12.5 / 12.4 ms | 15.9 / 15.7 ms | 825 MB | 7.2e-4 |
 | CPU | `graph-gather-matmul` | 22.0 / 20.0 ms | not run | 824 MB | 3.3e-3 |
 | | `graph-dense-all` | 39.4 / 39.8 ms | 46.6 / 46.6 ms | 1361 MB, 1898 MB with 16 tokens | 3.3e-3 |
+| NPU | `graph-gather-matmul --rewrite` | 12.9 / 12.5 ms | 16.1 / 16.0 ms | 827 MB | 7.2e-4 |
+| CPU | `graph-gather-matmul --rewrite` | 20.0 / 20.0 ms | 46.5 / 46.8 ms | 823 MB, 1898 MB with 16 tokens | 3.3e-3 |
 | GPU | both | killed | killed | over 2098 MB | |
+
+The rows with `--rewrite` are from 2027-01-02. There the graph gathers the chosen matrices, and rustnn computes
+convolutions on the Neural Engine and, for 16 tokens on the CPU, every expert.
 
 After the build the process holds 13 MB, and the Neural Engine 403 MB. This chip reads 1024 hidden
 values at full speed: with 1040 the layer takes the same 12.5 ms. On the GPU, Core ML widens the 8-bit weights

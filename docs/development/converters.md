@@ -163,6 +163,13 @@ Rules that hold for every converter:
   stored payload (float16 weights read as float32 stay float16 in the weight blob), and casts
   that WebNN leaves implementation-defined (a float whose truncation does not fit the integer
   target, or NaN) stay in the graph.
+- Expert layers are rewritten before the conversion (`expert_layers.rs`, called by the CoreML backend with
+  the form for the device). The module does not depend on CoreML: another backend calls `rewrite` with its own
+  rule. It follows values from `topK` to the sum by the position of their token, expert and width dimensions
+  instead of matching a sequence of operations. Whatever it cannot follow stays as written, so a new
+  operation in an expert needs an entry in `elementwise` only. Its tests run each rewrite through a small
+  interpreter, and `tests/test_coreml_expert_layers.rs` compares the devices.
+  [Forms and measurements](../integration/coreml.md#expert-layers).
 - A constant dequantization chain is kept as one compressed constant (`coreml_blockwise.rs`,
   applied after the constant fold on the same copy of the graph). The chain is a `cast` of an
   int8 or uint8 constant `[n, k]` to float16 or float32, an optional `sub` of a one-element
