@@ -105,6 +105,14 @@ static NSString *rustnn_invalid_program(NSURL *compiled_url, MLModelConfiguratio
 // Load an MLModel from a compiled URL with the given configuration. On success
 // `*out_model` is a RETAINED MLModel; the caller owns it and must release it
 // when done (see the ownership note on `rustnn_coreml_compile`).
+//
+// Low disk space (macOS 27.3, iOS 26.5): for the GPU, Core ML writes its program to
+// Library/Caches/<process>/com.apple.e5rt.e5bundlecache, marks it purgeable, and opens it again by
+// path before the first prediction. On a nearly full disk the system can delete it in between. Core
+// ML notices an early loss and compiles again. A later one fails the first prediction ("Failed to
+// add operation to E5 stream"), or aborts the process inside Metal, which no handler here can catch.
+// There is no check of the free space: neither the space a model needs nor the point at which the
+// system starts to delete is known here. That check is for the application, which knows its models.
 int rustnn_coreml_load(void *compiled_url, void *config, void **out_model, char *err,
                        size_t err_len) {
     *out_model = NULL;

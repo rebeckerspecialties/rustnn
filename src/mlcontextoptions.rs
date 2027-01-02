@@ -338,6 +338,11 @@ pub struct CoremlOptions {
     /// `MLGraph::rustnn_load_diagnostics`.
     /// The directory grows by about the weights size per graph and is never evicted by rustnn;
     /// deleting it is always safe. On iOS and watchOS use a `Library/Caches` location.
+    ///
+    /// Core ML writes copies of its own beside it. rustnn does not check the free space; an
+    /// application that loads large models should. On a nearly full disk a graph can run on the
+    /// CPU instead, fail its first dispatch or, for the GPU, end the process (see "Known limits"
+    /// in the CoreML integration guide).
     pub compiled_bundle_cache: Option<std::path::PathBuf>,
     /// Graph `(input, output)` name pairs whose value is carried between dispatches inside the
     /// compiled model as a CoreML `MLState` instead of crossing the host boundary. Mirrors the

@@ -640,7 +640,9 @@ The remaining expected failures come from the platform rather than from missing 
   same model fails too; build the graph again. On an M4 Max (macOS 27.3.1) with little free space, 4 of 16 runs
   of a layer with 2.1 GB of weights failed. On an iPhone 12, 37 loads of up to 268 MB worked, and the process
   ended when a test deleted the files 1 to 10 ms after they appeared. The in-memory route, which is the default on
-  the GPU, does not write these files, and a Neural Engine request worked without them.
+  the GPU, does not write these files, and a Neural Engine request worked without them. rustnn does not check
+  the free space, because neither the space a model needs nor the point at which the system starts to delete is
+  known to it. An application that loads large models should.
 
 See the [WPT conformance dashboard](https://rustnn.github.io/rustnn/wpt-conformance/) for the
 current per-operation status.
